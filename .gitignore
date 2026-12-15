@@ -4,6 +4,8 @@
 # Local data: face embeddings, photos and transcripts of real people
 data/glasses.db
 data/*.db
+data/*.db-wal
+data/*.db-shm
 
 # Face models are auto-downloaded on first run (~40 MB)
 data/models/
@@ -23,3 +25,6 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+
+# Debug log: rejected suggestions with transcript snippets
+data/*.jsonl

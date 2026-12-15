@@ -29,9 +29,12 @@
     const t = el("div", { class: "toast", role: "status" }, msg);
     document.body.append(t); setTimeout(() => t.remove(), 2200);
   };
+  // An auto-enrolled face has no name yet. "#12" tells two unknown people apart in lists.
+  const label = (p) => (p.named ? p.name : "Unknown Person");
+  const optLabel = (p) => (p.named ? p.name : `Unknown Person (#${p.id})`);
   const avatar = (p, big) => p.has_photo
     ? el("img", { class: "avatar" + (big ? " big" : ""), src: `/api/people/${p.id}/photo`, alt: "" })
-    : el("div", { class: "avatar" + (big ? " big" : ""), "aria-hidden": "true" }, (p.name || "?").trim()[0].toUpperCase());
+    : el("div", { class: "avatar" + (big ? " big" : ""), "aria-hidden": "true" }, ((p.named ? (p.name || "").trim()[0] : "") || "?").toUpperCase());
 
   // ---------------- list ----------------
   async function loadList() {
@@ -41,7 +44,7 @@
   function matches(p, q) {
     if (!q) return true;
     const pr = p.profile || {};
-    return [p.name, p.notes, p.latest_summary, pr.relationship, pr.designation, pr.recall_hint, ...(pr.key_facts || []), ...(pr.interests || [])]
+    return [label(p), p.notes, p.latest_summary, pr.relationship, pr.designation, pr.recall_hint, ...(pr.key_facts || []), ...(pr.interests || [])]
       .join(" ").toLowerCase().includes(q);
   }
   function renderList() {
@@ -51,7 +54,7 @@
     for (const p of shown) {
       const sub = (p.profile || {}).recall_hint || (p.named ? `${p.conversation_count} conversation${p.conversation_count === 1 ? "" : "s"}` : "Added automatically, no name yet");
       list.append(el("button", { class: "person-row", "aria-current": String(current === String(p.id)), onclick: () => (location.hash = p.id) },
-        avatar(p), el("span", {}, el("div", { class: "name" }, p.name), el("div", { class: "sub" }, sub))));
+        avatar(p), el("span", {}, el("div", { class: "name" }, label(p), !p.named ? el("span", { class: "muted small" }, ` #${p.id}`) : null), el("div", { class: "sub" }, sub))));
     }
     if (unassigned.length && !q) {
       list.append(el("button", { class: "person-row", "aria-current": String(current === "unassigned"), onclick: () => (location.hash = "unassigned") },
@@ -88,7 +91,7 @@
     const head = el("div", { class: "panel detail-head" },
       avatar(p, true),
       el("div", {},
-        el("h1", {}, p.name, " ", !p.named ? el("span", { class: "tag auto" }, "Added automatically") : null),
+        el("h1", {}, label(p), " ", !p.named ? el("span", { class: "tag auto" }, "Added automatically") : null),
         el("p", { class: "meta" }, [pr.relationship, pr.designation, `First met ${date(p.first_met)}`,
           `${p.conversation_count} conversation${p.conversation_count === 1 ? "" : "s"}`,
           p.last_seen ? `last seen ${ago(p.last_seen)}` : null].filter(Boolean).join(", "))),
@@ -109,19 +112,19 @@
         : el("p", { class: "muted small", style: "margin-top:8px" }, "No saved conversations with this person yet."));
 
     const merge = el("select", { "aria-label": "Person to merge" }, el("option", { value: "" }, "Choose a person…"),
-      others.map((o) => el("option", { value: o.id }, o.name)));
+      others.map((o) => el("option", { value: o.id }, optLabel(o))));
     const manage = el("details", { class: "panel" }, el("summary", {}, el("strong", {}, "Fix duplicates or remove")),
       el("div", { class: "stack", style: "margin-top:12px" },
         el("p", { class: "small muted" }, "If the glasses registered the same person twice, merge the other record into this one. Faces and conversations are combined."),
         el("div", { class: "row" }, merge, el("button", { onclick: async () => {
           if (!merge.value) return;
           const other = others.find((o) => String(o.id) === merge.value);
-          if (!confirm(`Merge ${other.name} into ${p.name}? This can't be undone.`)) return;
+          if (!confirm(`Merge ${optLabel(other)} into ${optLabel(p)}? This can't be undone.`)) return;
           await api(`/api/people/${p.id}/merge/${merge.value}`, { method: "POST" });
           toast("Merged"); await loadList(); route();
         } }, "Merge into this person")),
         el("div", {}, el("button", { class: "danger", onclick: async () => {
-          if (!confirm(`Delete ${p.name}? Their face data is removed. Conversations are kept under "No face seen".`)) return;
+          if (!confirm(`Delete ${optLabel(p)}? Their face data is removed. Conversations are kept under "No face seen".`)) return;
           await api(`/api/people/${p.id}`, { method: "DELETE" });
           toast("Deleted"); location.hash = ""; await loadList();
           $("detail").replaceChildren(el("div", { class: "panel empty" }, "Deleted."));
@@ -146,7 +149,7 @@
     });
     const move = el("select", { "aria-label": "Move conversation to" },
       el("option", { value: "" }, "Move to…"),
-      people.filter((x) => x.id !== personId).map((o) => el("option", { value: o.id }, o.name)),
+      people.filter((x) => x.id !== personId).map((o) => el("option", { value: o.id }, optLabel(o))),
       personId != null ? el("option", { value: "none" }, "No face seen") : null);
     move.onchange = async () => {
       if (!move.value) return;
@@ -173,7 +176,9 @@
     const text = (v) => el("input", { type: "text", value: v || "" });
     const lines = (v) => { const t = el("textarea", { rows: 4 }); t.value = (v || []).join("\n"); return t; };
     const f = {
-      name: text(p.name), relationship: text(pr.relationship), designation: text(pr.designation),
+      // Unknown: start empty. Saving the placeholder used to name them "Person 12" for good.
+      name: Object.assign(text(p.named ? p.name : ""), { placeholder: "Not known yet" }),
+      relationship: text(pr.relationship), designation: text(pr.designation),
       recall_hint: text(pr.recall_hint),
       notes: (() => { const t = el("textarea", { rows: 4 }); t.value = p.notes || ""; return t; })(),
       key_facts: lines(pr.key_facts), interests: lines(pr.interests),
@@ -190,7 +195,7 @@
       toast("Changes saved"); await loadList(); route();
     };
     $("detail").replaceChildren(el("div", { class: "panel stack" },
-      el("div", { class: "row" }, avatar(p, true), el("h1", {}, `Edit ${p.name}`)),
+      el("div", { class: "row" }, avatar(p, true), el("h1", {}, `Edit ${label(p)}`)),
       el("div", { class: "edit-grid" },
         field("Name", f.name), field("How you know them", f.relationship, "e.g. neighbour, classmate"),
         field("Role or title", f.designation, "Shown with their name on the glasses, e.g. teacher"),

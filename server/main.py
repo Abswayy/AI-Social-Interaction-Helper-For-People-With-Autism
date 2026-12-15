@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config
+from . import config, debuglog
 from .face import FaceEngine, decode_jpeg, encode_jpeg
 from .session import DeviceSession
 from .store import Store
@@ -59,12 +59,12 @@ def index():
 
 @app.get("/register")
 def register_page():
-    return FileResponse(WEB / "register.html")
+    return FileResponse(WEB / "register.html", headers=_NO_STORE)
 
 
 @app.get("/people")
 def people_page():
-    return FileResponse(WEB / "people.html")
+    return FileResponse(WEB / "people.html", headers=_NO_STORE)
 
 
 @app.get("/health")
@@ -85,6 +85,9 @@ def register(body: RegisterBody):
     """Self-registration: a person enrols their own face (with consent)."""
     if faces is None:
         raise HTTPException(503, "Face models are still loading. Try again in a few seconds.")
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Add your name first.")
     found_faces = []
     for b64 in body.photos[:5]:
         try:
@@ -100,8 +103,8 @@ def register(body: RegisterBody):
         raise HTTPException(400, "No single clear face found. Use a well-lit, front-facing photo with only you in it.")
     # If the glasses already auto-registered this face, claim that record instead of duplicating it.
     existing, _ = store.match(found_faces[0].embedding)
-    pid = existing or store.create_person(body.name.strip(), source="self")
-    store.rename(pid, body.name)
+    pid = existing or store.create_person(name, source="self")
+    store.rename(pid, name)
     if body.relationship.strip():
         store.update_person(pid, profile={"relationship": body.relationship})
     for f in found_faces:
@@ -109,7 +112,7 @@ def register(body: RegisterBody):
     best = max(found_faces, key=lambda f: f.score)
     if best.crop is not None:
         store.set_photo(pid, encode_jpeg(best.crop), only_if_missing=False)
-    return {"id": pid, "name": body.name, "linked_existing": existing is not None,
+    return {"id": pid, "name": name, "linked_existing": existing is not None,
             "photos_used": len(found_faces)}
 
 
@@ -201,6 +204,21 @@ def export():
     return JSONResponse(store.export(), headers={"Content-Disposition": "attachment; filename=people-export.json"})
 
 
+# ------------------------------------------------------------------ debugging
+@app.get("/api/debug/hallucinations")
+def hallucinations(limit: int = 200, download: bool = False):
+    """Rejected suggestions and dropped transcripts, newest last. Never shown on the lens."""
+    events = debuglog.recent(min(max(limit, 1), 5000))
+    headers = {"Content-Disposition": "attachment; filename=hallucinations.json"} if download else {}
+    return JSONResponse(events, headers=headers)
+
+
+@app.delete("/api/debug/hallucinations")
+def clear_hallucinations():
+    debuglog.clear()
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ live stream
 @app.websocket("/ws")
 async def ws(websocket: WebSocket):
@@ -217,24 +235,44 @@ async def ws(websocket: WebSocket):
             pass
 
     session = DeviceSession(send, store, faces, stt)
+    frame_tasks: set[asyncio.Task] = set()   # strong refs: asyncio only keeps weak ones
     await send({"type": "status", "ready": True})
     try:
         while True:
             msg = await websocket.receive()
             if msg.get("type") == "websocket.disconnect":
                 break
-            if msg.get("bytes"):
-                data = msg["bytes"]
-                if data[0] == MSG_AUDIO:
-                    await session.on_audio(data[1:])
-                elif data[0] == MSG_FRAME:
-                    asyncio.create_task(session.on_frame(data[1:]))
-            elif msg.get("text"):
-                await session.control(json.loads(msg["text"]))
+            # One bad message (malformed JSON, a bug in one handler) used to
+            # close the socket and end the conversation. Log it and carry on.
+            try:
+                if msg.get("bytes"):
+                    data = msg["bytes"]
+                    if data[0] == MSG_AUDIO:
+                        await session.on_audio(data[1:])
+                    elif data[0] == MSG_FRAME:
+                        task = asyncio.create_task(session.on_frame(data[1:]))
+                        frame_tasks.add(task)
+                        task.add_done_callback(_frame_done(frame_tasks))
+                elif msg.get("text"):
+                    payload = json.loads(msg["text"])
+                    if isinstance(payload, dict):
+                        await session.control(payload)
+            except (WebSocketDisconnect, asyncio.CancelledError):
+                raise
+            except Exception:
+                log.exception("error handling a device message")
     except WebSocketDisconnect:
         pass
     finally:
         await session.close()
+
+
+def _frame_done(tasks: set):
+    def done(task: asyncio.Task):
+        tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("face frame failed: %s", task.exception())
+    return done
 
 
 def run():

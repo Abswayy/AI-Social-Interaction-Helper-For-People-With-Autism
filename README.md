@@ -18,11 +18,13 @@ Remembering names, picking up on social cues and keeping a conversation going ar
 
 ## Features
 
-- **Face recognition and memory.** On-device face detection (YuNet) and 128-d embeddings (SFace) are matched against a database of people. Unknown faces are auto-enrolled, and their names are filled in later when someone says them in the conversation.
+- **Face recognition and memory.** On-device face detection (YuNet) and 128-d embeddings (SFace) are matched against a database of people. Unknown faces are auto-enrolled as "Unknown Person". The moment they say their name ("Hi, I'm Kabir"), or you greet them by it, the card on the lens updates, so a name forgotten mid-conversation is right there.
 - **Live transcription with speaker attribution.** WebRTC VAD and an adaptive noise gate (SNR plus pitch check) feed Whisper. Me vs. Them is decided automatically from voice pitch and loudness, with a hold-to-talk fallback. Clicking a transcript line corrects the speaker, and every correction teaches the model.
 - **Turn-taking cues.** The lens shows *"Your turn to speak"* when the other person pauses and *"Pause – let them finish"* when you interrupt.
-- **Context-aware reply suggestions.** An LLM suggests a reply only when the wearer is actually stuck (5 s of silence or repeated hesitation). If the conversation still stalls, an ice breaker follows. A second LLM pass removes suggestions that invent facts.
+- **Context-aware reply suggestions.** An LLM suggests a reply only when the wearer is actually stuck (5 s of silence or repeated hesitation). A yes/no question about your own life gets two ready-to-say lines ("Yes, I'll be there!" / "Not sure yet, sorry.") and you say the true one; an open one gets a fill-in line ("I'm from [your city]"), never an invented answer. If a remark is still unanswered at 8 s, an ice breaker is added. A second LLM pass removes suggestions that invent facts. The lens stays minimal: no coaching tips, and errors show on the page, not the glasses.
+- **Spoken suggestions.** When the lens shows a single suggestion, it is also read into the wearer's ear. Two or more lines (the yes/no pair, a reply with the 8 s ice breaker under it) stay silent, and a line being read stops when the lines change or are dismissed. The browser's own voice is used by default; set `TTS_PROVIDER=api` for a server voice (Groq Orpheus, OpenAI). While it reads, the mic sends silence so the voice isn't transcribed (turn this off in settings when using earphones).
 - **Hallucination guards on speech-to-text.** The app drops low-confidence segments, echoed lines and implausibly long outputs, and marks unclear lines so the AI doesn't answer things nobody said.
+- **Debug log.** Every suggestion the checker rejects is listed on the Live page (never on the lens) with the checker's reason, what was shown instead, and the conversation at that moment. Lines that got no reply (and why), and speech dropped by the guards, are listed too. Everything is also saved to `data/hallucinations.jsonl`.
 - **Automatic conversation memory.** When a conversation ends, the transcript becomes a structured record (summary, topics, mood, promises made) and the person's profile is merged with what's new (interests, how to talk with them, what to ask next time).
 - **People dashboard.** Browse everyone the glasses know, edit profiles, merge duplicates, reassign conversations and export everything as JSON.
 - **Hardware-agnostic.** Any device that streams mic and camera over a small [WebSocket protocol](PROTOCOL.md) and draws text can act as the glasses.
@@ -35,10 +37,11 @@ Remembering names, picking up on social cues and keeping a conversation going ar
 | Computer vision | OpenCV DNN: YuNet (detection), SFace (recognition), ONNX on CPU (~5 ms/frame) |
 | Audio | WebRTC VAD, custom noise gate, pitch (F0) and loudness speaker model |
 | Speech-to-text | Whisper large-v3 via Groq API (OpenAI or local `faster-whisper` optional) |
-| LLM | gpt-oss-120b via an OpenAI-compatible API (Groq default; OpenAI or Ollama supported) |
+| LLM | gpt-oss-120b via an OpenAI-compatible API (Groq default; OpenAI, Gemini, Claude or Ollama supported) |
+| Voice output | Device text-to-speech (browser `speechSynthesis`), or any OpenAI-compatible `/audio/speech` (Groq Orpheus, OpenAI) |
 | Storage | SQLite (local) or PostgreSQL (`DATABASE_URL`) |
 | Frontend | Vanilla JS, HTML and CSS (live HUD, people dashboard, self-registration) |
-| Testing | pytest (83 unit tests, no camera or mic needed) |
+| Testing | pytest (144 unit tests, no camera or mic needed) |
 
 ## Architecture
 
@@ -135,6 +138,7 @@ server/
   stt.py        Whisper (API or local) with accuracy guards
   cues.py       when to show suggestions, ice breakers and turn hints
   llm.py        OpenAI-compatible client: live cues, fact check, summaries
+  tts.py        spoken suggestions: speakable text, optional server voice
   prompts.py    all LLM prompts
   store.py      people, faces, conversations (SQLite or Postgres)
   config.py     every threshold and model name, overridable by env vars
@@ -179,11 +183,14 @@ Every threshold can be overridden with environment variables (see [`server/confi
 | "Your turn" too eager or too slow | `YOUR_TURN_MS` (default 1200) |
 | Sentences cut in half | `END_OF_TURN_MS` (700 → 900) |
 | Suggestions too rare / too frequent | `CUE_MIN_WORDS`, `CUE_MIN_CONF` |
-| Slow captions or rate-limit warnings | Smaller `LLM_MODEL`, lower `CUE_CONTEXT_TURNS` |
+| Slow captions, rate-limit warnings, suggestions missing | The checker runs on `LLM_CHECK_MODEL` (own rate limit) and a rate-limited call moves to `LLM_FALLBACK_MODEL`. Also: smaller `LLM_MODEL`, lower `CUE_CONTEXT_TURNS` |
 | Hindi / Hinglish | `STT_LANGUAGE=` (empty means auto-detect) |
 | Fully offline | `STT_PROVIDER=local` + Ollama for the LLM |
+| Robotic voice reading suggestions | `TTS_PROVIDER=api` (Groq Orpheus by default; `TTS_VOICE` = autumn, diana, hannah, austin, daniel or troy). Or turn *Read a single suggestion aloud* off |
+| Voice heard as the other person | Keep *Mute the mic while it reads* on, or use earphones |
+| Stop writing the hallucination log | `LOG_HALLUCINATIONS=false` |
 
-> Groq's free tier limits tokens per minute. In a fast conversation some cues may be skipped with a rate-limit warning.
+> Groq's free tier allows about 8,000 tokens per minute per model, roughly three suggestions a minute on one model. The checker runs on a second model and rate-limited calls fall back to it. A suggestion that still fails is listed under *No reply given* in the debug log.
 
 ## Roadmap
 

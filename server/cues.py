@@ -23,6 +23,7 @@ _FILLER_PHRASES = {
     "right", "sure", "cool", "nice", "wow", "oh", "ah", "aha", "alright",
     "all right", "got it", "i see", "thanks", "thank you", "lol", "haha",
     "hahaha", "okay okay", "yeah yeah", "oh wow", "oh ok", "oh okay",
+    "you know", "ya know", "y'know", "know what i mean", "you know what i mean", "right right",
 }
 _FILLER_WORDS = {
     "yeah", "yea", "yep", "yup", "yes", "no", "nah", "ok", "okay", "k",
@@ -32,9 +33,26 @@ _FILLER_WORDS = {
 }
 # Last word means the clause is still open ("we went to the", "and then").
 _DANGLING = {
-    "and", "but", "so", "because", "or", "like", "then", "if", "that",
+    "and", "but", "because", "or", "if",
     "the", "a", "an", "to", "of", "with", "for",
 }
+# These end plenty of finished lines ("I think so", "I love that", "see you then",
+# "something like that"), so they only leave a clause open after a word that
+# needs more ("and so", "and then", "it was so", "I feel like", "it's like").
+_SOFT_DANGLING = {"so", "like", "then", "that"}
+_SOFT_LEADS = _DANGLING | {
+    "is", "was", "it's", "its", "just", "really", "even", "more", "also",
+    "feel", "feels", "felt", "look", "looks", "seem", "seems", "sound", "sounds",
+}
+
+
+def _unfinished(words: list[str]) -> bool:
+    last = words[-1]
+    if last in _DANGLING:
+        return True
+    if last in _SOFT_DANGLING:
+        return len(words) == 1 or words[-2] in _SOFT_LEADS
+    return False
 _Q_PREFIXES = (
     "what ", "why ", "how ", "when ", "where ", "who ", "which ",
     "what's ", "whats ", "how's ", "hows ", "who's ", "whos ",
@@ -56,18 +74,45 @@ def _words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9']+", (text or "").lower())
 
 
+# Laughter as Whisper writes it: "hehehe", "Hahaha", "heh", "lol".
+_LAUGH = re.compile(r"^(?:(?:h+[aeiou]+){2,}h*|a?(?:ha){2,}h*|he+h+|lo+l+|lmf?ao+|rofl)$")
+
+
+def _is_laugh(words: list[str]) -> bool:
+    return bool(words) and all(_LAUGH.match(w) for w in words)
+
+
 def _is_filler(words: list[str]) -> bool:
     phrase = " ".join(words)
     if phrase in _FILLER_PHRASES:
         return True
+    if _is_laugh(words):
+        return True
     return len(words) <= 4 and all(w in _FILLER_WORDS for w in words)
+
+
+# "..., right?" without the question mark: Whisper often leaves it off.
+# "right" / "correct" only count when the line is about the listener
+# ("you're coming right"), so "that's right" stays a statement.
+_TAG_ANY = ("isn't it", "aren't you", "don't you", "won't you", "didn't you", "haven't you",
+            "can't you", "wasn't it", "weren't you", "isn't that", "aren't they", "doesn't it")
+_TAG_YOU = ("right", "correct")
+
+
+def _tag_question(words: list[str]) -> bool:
+    if len(words) < 4:
+        return False
+    tail2 = " ".join(words[-2:]).replace("'", "")
+    if tail2 in {t.replace("'", "") for t in _TAG_ANY}:
+        return True
+    return words[-1] in _TAG_YOU and any(w in ("you", "you're", "youre", "your") for w in words[:-1])
 
 
 def _is_question(text: str, words: list[str]) -> bool:
     if "?" in (text or ""):
         return True
     phrase = " ".join(words) + " "
-    return phrase.startswith(_Q_PREFIXES)
+    return phrase.startswith(_Q_PREFIXES) or _tag_question(words)
 
 
 def cue_decision(turn: dict | None) -> tuple[str | None, str]:
@@ -84,7 +129,7 @@ def cue_decision(turn: dict | None) -> tuple[str | None, str]:
         return None, "noise"
     if _is_filler(words):
         return None, "backchannel"
-    if words[-1] in _DANGLING and "?" not in text:
+    if _unfinished(words) and "?" not in text:
         return None, "unfinished"
     if _is_question(text, words):
         if len(words) < config.CUE_MIN_QUESTION_WORDS:
@@ -97,6 +142,136 @@ def cue_decision(turn: dict | None) -> tuple[str | None, str]:
 
 def cue_moment(turn: dict | None) -> str | None:
     return cue_decision(turn)[0]
+
+
+# ------------------------------------------------------------ yes/no questions about the wearer
+# "Did you look at the course?", "You're coming, right?". Only the wearer knows the
+# answer. A single suggested answer ("I haven't looked yet") was a guess the checker
+# model let through, so these questions always get two lines, one yes and one no,
+# and the wearer reads the true one. answer_side() tells the two apart.
+_YN_ASK = ("do you", "did you", "have you", "are you", "were you", "will you", "would you",
+           "can you", "could you", "should you", "had you", "do u", "did u", "are u")
+_YN_TELL = ("you're", "youre", "you are", "you were", "you will", "you'll", "you have",
+            "you've", "you did", "you do", "you can", "you still")
+_LEAD_INS = {"and", "so", "but", "oh", "hey", "okay", "ok", "well", "also", "wait", "yeah",
+             "anyway", "um", "uh", "then", "btw", "listen", "like"}
+_YES_START = ("yes", "yeah", "yep", "yup", "sure", "definitely", "absolutely", "totally",
+              "certainly", "of course", "for sure", "i'd love", "i would love", "count me in",
+              "sounds good", "sounds great", "i'll be there", "i will be there", "i did", "i do",
+              "i have", "i am", "i'm in", "i'm coming", "i can", "i will", "i'll", "i've")
+_NO_START = ("no", "nope", "nah", "not", "sorry", "unfortunately", "maybe", "probably not",
+             "i haven't", "i have not", "i didn't", "i did not", "i can't", "i cannot", "i won't",
+             "i will not", "i don't", "i do not", "i'm not", "i am not", "i'm afraid",
+             "i might not", "i may not", "i'm unsure", "i've not", "hmm not")
+_SOFT_OPEN = {"oh", "um", "uh", "well", "hmm", "ah", "haha", "honestly", "actually", "aw", "ooh"}
+
+
+def yes_no_about_wearer(text: str) -> bool:
+    """They asked the wearer a yes/no question about their own life, plans, or actions."""
+    for sent in re.findall(r"[^.?!]+[.?!]?", text or ""):
+        words = _words(sent)
+        while words and words[0] in _LEAD_INS:
+            words = words[1:]
+        if len(words) < 2:
+            continue
+        phrase = " ".join(words) + " "
+        if phrase.startswith(tuple(p + " " for p in _YN_ASK)):
+            return True
+        if phrase.startswith(tuple(p + " " for p in _YN_TELL)) and (
+                sent.strip().endswith("?") or _tag_question(words)):
+            return True
+        # "...three weeks you are coming right" (Whisper left out the comma and "?")
+        if _tag_question(words) and any(w in ("you", "you're", "youre") for w in words[-6:]):
+            return True
+    return False
+
+
+def answer_side(line: str) -> str | None:
+    """'yes' or 'no' for a line that answers a yes/no question, else None.
+    "Yes, I'll be there!" -> yes; "Not sure yet, sorry." -> no; "When is it?" -> None."""
+    words = _words((line or "").replace("\u2019", "'"))
+    while words and words[0] in _SOFT_OPEN:
+        words = words[1:]
+    phrase = " ".join(words) + " "
+    if phrase.startswith(tuple(p + " " for p in _NO_START)):
+        return "no"
+    if phrase.startswith(tuple(p + " " for p in _YES_START)):
+        return "yes"
+    return None
+
+
+# ------------------------------------------------------------ hearing a name
+# An unknown person often says their name early on ("Hi, I'm Kabir"), and that is
+# exactly when the wearer forgets it. The card should show it straight away, not
+# only after the conversation is summarised.
+_NAME = r"[A-Z][a-z'\-]+(?:\s+[A-Z][a-z'\-]+)?"
+_FILLERS = r"(?:(?:uh|um|er|erm|like|so)[,.]?\s+)*"
+# Unmistakable: taken as is (Whisper sometimes writes a name in lower case).
+_SURE_INTRO = re.compile(r"\b(?i:my\s+name\s+is|my\s+name's)[,.]?\s+" + _FILLERS +
+                         r"([A-Za-z][A-Za-z'\-]+(?:\s+[A-Z][a-z'\-]+)?)")
+# Plausible, but "I'm Indian" and "this is Bruno" look the same: the model checks these.
+_THEM_INTRO = re.compile(r"\b(?i:i'm|i\s+am|this\s+is|it's|call\s+me|you\s+can\s+call\s+me)[,.]?\s+"
+                         + _FILLERS + "(" + _NAME + ")")
+_ME_ADDRESS = re.compile(r"(?:^|[.!?,]\s*)(?i:hi|hey|hello)[,\s]+(" + _NAME + r")\b"
+                         r"|\b(?i:nice|good|great|lovely)\s+(?i:to\s+meet\s+you|meeting\s+you)[,\s]+("
+                         + _NAME + ")")
+_NOT_A_NAME_WORD = {
+    "not", "a", "an", "the", "just", "so", "like", "um", "uh", "actually", "really", "very",
+    "sorry", "fine", "good", "okay", "ok", "here", "there", "back", "done", "sure", "happy",
+    "glad", "new", "from", "going", "in", "on", "at", "with", "and", "but", "i", "it", "that",
+    "this", "what", "kind", "sort", "gonna", "trying", "also", "still", "always", "never",
+    "pretty", "super", "totally", "everyone", "everybody", "guys", "all", "you", "there",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "english", "indian", "hindi", "american", "british", "hindu", "muslim", "christian", "sikh",
+    "jain", "vegan", "vegetarian", "google", "amazon", "microsoft", "flipkart", "infosys",
+}
+
+
+def name_candidate(text: str, speaker: str) -> tuple[str, bool] | None:
+    """A name the other person may have just given: (name, sure).
+
+    THEM: "My name is Kabir" (sure), "I'm Kabir" / "call me K" (to be checked).
+    ME:   "Hi Kabir", "Nice to meet you, Kabir" (to be checked).
+    """
+    text = (text or "").replace("’", "'")
+    hits: list[tuple[str, bool]] = []
+    if speaker == "them":
+        m = _SURE_INTRO.search(text)
+        if m:
+            hits.append((m.group(1), True))
+        m = _THEM_INTRO.search(text)
+        if m:
+            hits.append((m.group(1), False))
+    elif speaker == "me":
+        m = _ME_ADDRESS.search(text)
+        if m:
+            hits.append((m.group(1) or m.group(2), False))
+    for raw, sure in hits:
+        words = raw.split()
+        if words[0].lower() in _NOT_A_NAME_WORD:
+            continue
+        if len(words) == 2 and words[1].lower() in _NOT_A_NAME_WORD:
+            words = words[:1]
+        return " ".join(w[:1].upper() + w[1:] for w in words), sure
+    return None
+
+
+_FRAGMENT_REASONS = {"too short to answer", "question too short", "unfinished", "backchannel"}
+
+
+def is_fragment(turn: dict | None) -> bool:
+    """A scrap like "and", "So,", "I'm sorry" that leaves their earlier line still unanswered."""
+    if not turn or turn.get("speaker") != "them":
+        return False
+    moment, why = cue_decision(turn)
+    return moment is None and why in _FRAGMENT_REASONS and len(_words(turn.get("text") or "")) <= 3
+
+
+def asks_wearer(turn: dict | None) -> bool:
+    """The other person asked the wearer something that needs its own answer."""
+    if not turn or turn.get("speaker") != "them":
+        return False
+    return cue_decision(turn)[0] == "question"
 
 
 # Sounds and short phrases that mean the wearer is stuck, not that they answered.
@@ -203,7 +378,8 @@ def _is_noise(text: str, words: list[str] | None = None) -> bool:
     if not raw:
         return False
     if re.fullmatch(
-            r"[\(\[\*<\"']?\s*(?:cough\w*|ahem+|achoo+|sneeze\w*|sniff\w*|khm+|hem+)\s*[\)\]\*>\"'.!?]*",
+            r"[\(\[\*<\"']?\s*(?:cough\w*|ahem+|achoo+|sneeze\w*|sniff\w*|khm+|hem+|"
+            r"laugh\w*|chuckl\w*|giggl\w*)\s*[\)\]\*>\"'.!?]*",
             raw):
         return True
     words = _words(raw) if words is None else words
@@ -344,6 +520,8 @@ def suggestion_expired(turn: dict | None, replies: list[str] | None = None, anch
     if wearer and not is_ignorable(text):
         if short and _is_noise(text, words):
             return False
+        return True
+    if not wearer and asks_wearer({**turn, "speaker": "them"}):
         return True
     if short:
         return False

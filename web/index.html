@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Live · Social Cue Glasses</title>
-<link rel="stylesheet" href="/static/style.css?v=4">
+<link rel="stylesheet" href="/static/style.css?v=7">
 <style>
   /* Idle caption card. An id rule so a cached stylesheet cannot keep it solid. */
   #lensPlate { opacity: 0.18; transition: opacity .35s ease; }
@@ -53,6 +53,7 @@
       <button id="start" class="primary">Start</button>
       <button id="end" disabled>End conversation</button>
       <button id="hudonly" title="Fill the screen with this view. Press Esc to leave.">Glasses view only</button>
+      <span class="muted small" id="pageNote" role="status"></span>
     </div>
   </section>
 
@@ -83,17 +84,40 @@
       <summary><strong>What to show on the glasses</strong></summary>
       <div class="inline"><span>Reply suggestions</span>
         <select id="num_replies"><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option></select></div>
-      <p class="muted small">One reply appears after 5 seconds of silence, or after a couple of umms and ahhs. If the conversation is still stuck at 8 seconds, that line stays and one ice breaker is added.</p>
+      <p class="muted small">One reply appears after 5 seconds of silence, or after a couple of umms and ahhs. A yes/no question about you gets two lines, a yes and a no: say the true one. If a remark is still unanswered at 8 seconds, one ice breaker is added.</p>
       <label class="check"><input type="checkbox" id="fade_idle" checked> Fade captions until needed</label>
-      <p class="muted small">The box stays dim, then brightens for 8 seconds when someone hesitates or a suggestion appears. "Your turn" and "let them finish" stay bright.</p>
-      <label class="check"><input type="checkbox" id="social" checked> Social tips</label>
+      <p class="muted small">Only the name card dims while nothing is happening. Suggestions, "your turn" and "let them finish" stay bright.</p>
+      <label class="check"><input type="checkbox" id="speak_single" checked> Read a single suggestion aloud</label>
+      <p class="muted small">Only when the lens shows one line. Two or more lines, like the yes / no pair, stay silent.
+        <button class="link small" id="testVoice" type="button">Test voice</button></p>
+      <label class="check"><input type="checkbox" id="mute_while_speaking" checked> Mute the mic while it reads</label>
+      <p class="muted small">Keeps the speaker's voice from being heard as someone talking. Turn this off if you use earphones.</p>
       <label class="check"><input type="checkbox" id="emotion" checked> How they seem to feel</label>
       <label class="check"><input type="checkbox" id="turn_hints" checked> When to speak or pause</label>
       <div class="inline"><span>Max words per line</span><input type="number" id="max_words" min="4" max="20" value="10"></div>
     </details>
+
+    <details class="panel debug" id="debugPanel">
+      <summary><strong>Debug log</strong><span class="count" id="hallCount">0</span></summary>
+      <p class="muted small" style="margin-top:8px">Suggestions the checker rejected for inventing a fact (what was shown
+        instead is in green), lines from them that got no reply and why, and speech the guards threw away.
+        None of this reaches the glasses.
+        Everything is also saved to <code>data/hallucinations.jsonl</code>.</p>
+      <div class="tools">
+        <select id="hallFilter" aria-label="Show">
+          <option value="all">All</option>
+          <option value="replies">Rejected suggestions</option>
+          <option value="skipped">No reply given</option>
+          <option value="transcript">Speech-to-text drops</option>
+        </select>
+        <a class="small" href="/api/debug/hallucinations?limit=5000&amp;download=true" download>Download log</a>
+        <button class="link small" id="hallClear">Clear log</button>
+      </div>
+      <div class="hall-list" id="hallList"><p class="muted small" id="hallEmpty">Nothing logged yet.</p></div>
+    </details>
   </section>
 </main>
 
-<script src="/static/client.js?v=5"></script>
+<script src="/static/client.js?v=10"></script>
 </body>
 </html>

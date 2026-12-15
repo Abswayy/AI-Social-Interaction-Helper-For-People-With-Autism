@@ -103,7 +103,17 @@ LLM_API_KEY = _env("LLM_API_KEY", GROQ_API_KEY)
 LLM_MODEL = _env("LLM_MODEL", "openai/gpt-oss-120b")          # live cues (llama-3.3-70b was retired Aug 2026)
 LLM_REASONING_EFFORT = _env("LLM_REASONING_EFFORT", "low")   # for reasoning models: low = fastest
 LLM_SUMMARY_MODEL = _env("LLM_SUMMARY_MODEL", "")              # "" = same as LLM_MODEL
-LLM_CHECK_MODEL = _env("LLM_CHECK_MODEL", "")                  # hallucination check; "" = same as LLM_MODEL
+# Hallucination check; "" = same as LLM_MODEL. On Groq the smaller model is the better checker
+# (it caught "[Yes / No], I looked at it" where 120b did not) and has its own rate limit, so
+# checking no longer eats into the budget for writing replies.
+_ON_GROQ = LLM_BASE_URL.rstrip("/") == GROQ_URL
+LLM_CHECK_MODEL = _env("LLM_CHECK_MODEL", "openai/gpt-oss-20b" if _ON_GROQ else "")
+# When a model is rate limited for longer than a live cue can wait, that one call goes to
+# this model instead (each Groq model has its own tokens-per-minute limit). "" = off.
+LLM_FALLBACK_MODEL = _env("LLM_FALLBACK_MODEL", "openai/gpt-oss-20b" if _ON_GROQ else "")
+# Extra output tokens reserved for a reasoning model's thinking. Groq counts the whole
+# reservation against the per-minute limit, so it is kept close to what is really used.
+LLM_REASONING_HEADROOM = _env("LLM_REASONING_HEADROOM", 400, int)
 LLM_TIMEOUT_S = _env("LLM_TIMEOUT_S", 20, float)
 LLM_MAX_CONCURRENT = _env("LLM_MAX_CONCURRENT", 4, int)        # global cap across users
 CUE_CONTEXT_TURNS = _env("CUE_CONTEXT_TURNS", 12, int)         # rolling window sent for cues
@@ -118,6 +128,33 @@ CUE_MIN_CONF = _env("CUE_MIN_CONF", 0.40, float)               # shakier than th
 CUE_REPEAT_BELOW = _env("CUE_REPEAT_BELOW", 0.35, float)       # long line this shaky: ask them to repeat
 CUE_MIN_WORDS = _env("CUE_MIN_WORDS", 3, int)                  # statements shorter than this are not answered
 CUE_MIN_QUESTION_WORDS = _env("CUE_MIN_QUESTION_WORDS", 2, int)
+
+# ---------- Spoken suggestions ----------
+# When the lens shows exactly one suggestion, it is also read into the wearer's ear.
+# Two or more lines (the yes/no pair, reply + ice breaker) stay silent: nobody can
+# listen to three options at once.
+#   device = the glasses / browser speak the text with their own voice (free, instant)
+#   api    = this server makes the audio with an OpenAI-compatible /audio/speech
+#            endpoint and sends it along; the device voice is the fallback if it fails
+TTS_PROVIDER = _env("TTS_PROVIDER", "device")
+# Same provider as speech-to-text by default (both are /audio endpoints), so moving
+# the LLM to another provider does not move the voice with it.
+TTS_BASE_URL = _env("TTS_BASE_URL", STT_API_BASE_URL)
+TTS_API_KEY = _env("TTS_API_KEY", STT_API_KEY)
+_TTS_ON_GROQ = TTS_BASE_URL.rstrip("/") == GROQ_URL
+# Groq: Orpheus (English voices autumn, diana, hannah, austin, daniel, troy; WAV only,
+# 200 characters max). OpenAI: gpt-4o-mini-tts with e.g. "coral".
+TTS_MODEL = _env("TTS_MODEL", "canopylabs/orpheus-v1-english" if _TTS_ON_GROQ else "gpt-4o-mini-tts")
+TTS_VOICE = _env("TTS_VOICE", "hannah" if _TTS_ON_GROQ else "coral")
+TTS_FORMAT = _env("TTS_FORMAT", "wav")
+# A suggestion read out late is worse than one read by the device voice now.
+TTS_TIMEOUT_S = _env("TTS_TIMEOUT_S", 4.0, float)
+
+# ---------- Debugging ----------
+# Every suggestion the checker rejects (and every transcript the speech guards
+# drop) is written here and shown in the Live page's debug panel. Never on the lens.
+LOG_HALLUCINATIONS = _env("LOG_HALLUCINATIONS", True, bool)
+HALLUCINATION_LOG = Path(_env("HALLUCINATION_LOG", str(DATA_DIR / "hallucinations.jsonl")))
 
 # ---------- Conversation lifecycle ----------
 SESSION_END_NO_FACE_S = _env("SESSION_END_NO_FACE_S", 25, float)

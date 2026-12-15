@@ -14,6 +14,7 @@ import re
 import httpx
 
 from . import config, prompts
+from .cues import answer_side, yes_no_about_wearer
 
 log = logging.getLogger("llm")
 _sem = asyncio.Semaphore(config.LLM_MAX_CONCURRENT)   # global cap = backpressure under load
@@ -39,9 +40,14 @@ FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27
 FALLBACK_STT = ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-1"]
 
 
+_REASONING_HINTS = ("gpt-oss", "qwen3", "gpt-5", "gpt-6", "gemini-2.5", "gemini-3",
+                    "claude", "muse-spark", "minimax", "deepseek-r", "thinking")
+
+
 def is_reasoning(model: str) -> bool:
+    """Models that think before answering. Their thinking eats into max_tokens."""
     m = model.lower()
-    return "gpt-oss" in m or m.startswith(("o1", "o3", "o4")) or "qwen3" in m
+    return m.rsplit("/", 1)[-1].startswith(("o1", "o3", "o4")) or any(h in m for h in _REASONING_HINTS)
 
 
 async def chat_json(system: str, user: str, model: str | None = None,
@@ -53,21 +59,138 @@ async def chat_json(system: str, user: str, model: str | None = None,
         "temperature": temperature, "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }
+    base = dict(body)
+    _fit_body(body, model, max_tokens)
+    async with _sem:
+        r = await _post_chat(body)
+        alt = _rate_limit_alternate(model)
+        if r.status_code == 429 and alt:
+            # Each model has its own per-minute budget. A suggestion from the other
+            # model now beats no suggestion at all.
+            log.warning("%s is rate limited (%s); using %s for this call",
+                        model, _error_text(r)[:80], alt)
+            model = alt
+            body = {**base, "model": alt}      # not the first model's adjusted copy
+            _fit_body(body, alt, max_tokens)
+            r = await _post_chat(body)
+    if r.status_code >= 400:
+        raise LLMError(f"{r.status_code} from LLM ({model}): {_error_text(r)}")
+    try:
+        content = r.json()["choices"][0]["message"].get("content") or ""
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise LLMError(f"unexpected reply shape from {model}: {r.text[:200]}")
+    if not content.strip():
+        raise LLMError(f"empty reply from {model} (token budget used up by reasoning?)")
+    try:
+        data = parse_json(content)
+    except json.JSONDecodeError:
+        raise LLMError(f"{model} did not return JSON: {content[:120]!r}")
+    if not isinstance(data, dict):
+        raise LLMError(f"{model} returned JSON that is not an object: {content[:120]!r}")
+    return data
+
+
+def _fit_body(body: dict, model: str, max_tokens: int) -> None:
+    body.pop("max_completion_tokens", None)
     if is_reasoning(model):
         # Reasoning tokens count against max_tokens: keep thinking short, leave room for the answer.
         body["reasoning_effort"] = getattr(config, "LLM_REASONING_EFFORT", "low")
-        body["max_tokens"] = max_tokens + 600
-    async with _sem:
+        body["max_tokens"] = max_tokens + int(getattr(config, "LLM_REASONING_HEADROOM", 400))
+    else:
+        body.pop("reasoning_effort", None)
+        body["max_tokens"] = max_tokens
+    for param in _UNSUPPORTED.get(model, ()):
+        _adapt(body, param)
+
+
+# "OpenAI-compatible" APIs disagree on a few fields: OpenAI's reasoning models want
+# max_completion_tokens and only the default temperature, Claude's compatibility
+# layer rejects response_format json_object and (on newer models) temperature.
+# A 400 that names one of these fields drops or renames it, and the choice is
+# remembered per model so later calls do not pay for the failed request again.
+_ADAPTABLE = ("reasoning_effort", "response_format", "temperature", "max_tokens")
+_UNSUPPORTED: dict[str, set[str]] = {}
+
+
+def _adapt(body: dict, param: str) -> bool:
+    if param == "max_tokens":
+        if "max_tokens" not in body:
+            return False
+        body["max_completion_tokens"] = body.pop("max_tokens")
+        return True
+    return body.pop(param, None) is not None
+
+
+def _unsupported_param(r: httpx.Response, body: dict) -> str | None:
+    """The request field a 400 complains about, if it is one we can do without."""
+    try:
+        err = r.json().get("error") or {}
+    except Exception:
+        err = {}
+    if not isinstance(err, dict):
+        err = {"message": str(err)}
+    if err.get("code") == "json_validate_failed":
+        return None                      # the model wrote bad JSON; the field is fine
+    message = str(err.get("message") or "").lower()
+    named = str(err.get("param") or "").lower()
+    if not message and not named:
+        message = r.text[:400].lower()
+    for param in _ADAPTABLE:
+        if param not in body:
+            continue
+        if param == "max_tokens":
+            # "Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead."
+            if "max_completion_tokens" in message and (named == "max_tokens" or "max_tokens" in message):
+                return param
+            continue
+        if named == param or param in message:
+            return param
+    return None
+
+
+def _rate_limit_alternate(model: str) -> str | None:
+    """Another model to try when this one is out of its per-minute budget."""
+    for alt in (getattr(config, "LLM_FALLBACK_MODEL", ""), config.LLM_MODEL):
+        if alt and alt != model:
+            return alt
+    return None
+
+
+# A live cue is useless after a few seconds, so a rate-limit wait longer than
+# this is not worth it: try the fallback model, or fail fast.
+_MAX_RETRY_WAIT_S = 3.0
+
+
+async def _post_chat(body: dict) -> httpx.Response:
+    r = None
+    waits = 0
+    for _ in range(3 + len(_ADAPTABLE)):
         r = await _http().post("/chat/completions", json=body)
-        if r.status_code == 400 and "reasoning" in r.text:
+        if r.status_code == 400 and "reasoning" in r.text and "reasoning_effort" in body:
             body.pop("reasoning_effort", None)          # provider doesn't support it
-            r = await _http().post("/chat/completions", json=body)
-    if r.status_code >= 400:
-        raise LLMError(f"{r.status_code} from LLM ({model}): {_error_text(r)}")
-    content = r.json()["choices"][0]["message"].get("content") or ""
-    if not content.strip():
-        raise LLMError(f"empty reply from {model} (token budget used up by reasoning?)")
-    return parse_json(content)
+            continue
+        if r.status_code == 400:
+            param = _unsupported_param(r, body)
+            if param and _adapt(body, param):
+                log.info("%s does not take '%s'; adjusted the request", body.get("model"), param)
+                _UNSUPPORTED.setdefault(body.get("model", ""), set()).add(param)
+                continue
+        if r.status_code == 429 and waits < 2:
+            wait = _retry_after(r)
+            if wait <= _MAX_RETRY_WAIT_S:
+                waits += 1
+                log.info("rate limited, retrying in %.1fs", wait)
+                await asyncio.sleep(wait)
+                continue
+        return r
+    return r
+
+
+def _retry_after(r: httpx.Response) -> float:
+    try:
+        return max(0.2, float(r.headers.get("retry-after", "1")))
+    except ValueError:
+        return 1.0
 
 
 def _error_text(r: httpx.Response) -> str:
@@ -82,7 +205,9 @@ async def resolve_models() -> None:
     try:
         r = await _http().get("/models")
         r.raise_for_status()
-        available = {m["id"] for m in r.json().get("data", [])}
+        ids = [m["id"] for m in r.json().get("data", [])]
+        # Gemini lists "models/gemini-3.8-flash" but takes "gemini-3.8-flash".
+        available = set(ids) | {i.removeprefix("models/") for i in ids}
     except Exception as e:
         log.warning("Could not list models at %s (%s); using configured names as-is",
                     config.LLM_BASE_URL, e)
@@ -91,6 +216,7 @@ async def resolve_models() -> None:
             ("LLM_MODEL", FALLBACK_MODELS, True),
             ("LLM_SUMMARY_MODEL", FALLBACK_MODELS, True),
             ("LLM_CHECK_MODEL", FALLBACK_MODELS, True),
+            ("LLM_FALLBACK_MODEL", FALLBACK_MODELS, True),
             ("STT_API_MODEL", FALLBACK_STT, config.STT_API_BASE_URL == config.LLM_BASE_URL)):
         current = getattr(config, attr)
         if not same_provider or not current or current in available:
@@ -234,64 +360,113 @@ def _ensure_replies(raw: list[str], kept: list[str], *, fill_empty: int, moment:
     return out
 
 
-async def live_cues(person, turns: list[dict], settings: dict, moment: str = "") -> dict:
-    """Returns {"replies": [up to n], "social": str|None, "emotion": str|None}.
+_STALLED = (" The wearer has been quiet for a few seconds and seems stuck. "
+            "Give the single best thing to say next.")
+
+# A yes/no question about the wearer ("Did you look at it?", "You're coming,
+# right?"). Only the wearer knows the answer, so the lens shows two ready-to-say
+# lines, one yes and one no, and they read the true one. A single "[Yes / Not
+# yet], thanks!" frame was honest too, but made them build the sentence.
+_PAIR_FALLBACK = ("Yes!", "Not really.")
+_PAIR_SCHEMA = (
+    "array of exactly 2 replies, at most 6 words each: the FIRST says yes, the SECOND says the "
+    "natural no for this question ('Not yet' for something not done yet, 'Not sure yet' for a "
+    "plan, 'Not really' for a like or habit). Each is complete, warm, and ready to say as is. "
+    "No question at the end, no brackets. Add nothing beyond yes or no that the transcript and "
+    "the known profile do not show: no made-up times, places, names, or opinions. If the profile "
+    "holds the answer, the yes-line uses it (\"Do you remember my cat's name?\" -> \"Yes, it's "
+    "Mochi!\"). Example: [\"Yes, I'll be there!\", \"Not sure yet, sorry.\"]")
+_PAIR_CONTEXT = (
+    "These two lines are shown together as the answers to a yes/no question about the wearer: "
+    "line 0 says yes, line 1 says no. The wearer says whichever is true, so do NOT drop a line "
+    "for answering yes or no. Drop a line only if it adds a made-up detail beyond yes or no "
+    "(a time, a place, a name, what the thing was like) that the profile and conversation above "
+    "do not contain. A detail taken from the profile is fine.")
+
+
+async def live_cues(person, turns: list[dict], settings: dict, moment: str = "", *,
+                    anchor: str = "", stalled: bool = False,
+                    report: list | None = None) -> dict:
+    """Returns {"replies": [...], "social": None, "emotion": str|None}.
 
     The caller has already decided this moment is worth a suggestion. The suggester
     is not asked again to fill a quota. A second model reviews the lines and drops
     any that invent a fact. A dropped line, or an empty list, is replaced with a
     generic reaction or an open question so the wearer still has something to say.
+    A yes/no question about the wearer always gets a yes-line and a no-line.
+
+    `anchor` is the line being answered. Without it the last line from THEM is
+    used, which may be a later "okay" rather than the question.
+    `report`, if given, collects every rejected line as {"text", "reason"}.
     """
     n = max(0, min(int(settings.get("num_replies", 2)), 4))
-    want_social = settings.get("social", True)
     want_emotion = settings.get("emotion", True)
     max_words = int(settings.get("max_words", 10))
+    if not n and not want_emotion:
+        return {"replies": [], "social": None, "emotion": None}
 
+    last_them = anchor or next((t["text"] for t in reversed(turns) if t["speaker"] == "them"), "")
+    pair = bool(n) and yes_no_about_wearer(last_them)
     schema = {}
-    if n:
+    if pair:
+        schema["replies"] = _PAIR_SCHEMA
+    elif n:
         schema["replies"] = (
-            f"array of 1 to {n} different short replies the wearer can say. "
-            "Reactions, empathy, follow-ups, and paraphrases are welcome, even in new words. "
-            "Never include a fact, name, place, time, job, or plan that is not in the transcript "
-            "or profile, and never answer the wearer's own life for them. "
-            "If a specific reply would invent a fact, use a generic reaction or an open question")
-    if want_social:
-        schema["social"] = ("one short social-cue tip (e.g. 'They asked a question - answer, then ask back') "
-                            "or null if none is worth showing")
+            f"array of 1 to {n} different short replies the wearer can say, best first. "
+            "Respond to what THEM actually said: reactions, empathy, follow-ups, and paraphrases "
+            "are welcome, even in new words. Never include a fact, name, place, time, job, or plan "
+            "that is not in the transcript or profile. If THEM asked about the wearer's own life, "
+            "use a sentence frame with one [blank] the wearer fills in")
     if want_emotion:
         schema["emotion"] = ("THEM's likely feeling in 1-3 words, from their words only "
                              "(e.g. 'excited', 'a bit worried') or null if it is not clear")
-    if not schema:
-        return {"replies": [], "social": None, "emotion": None}
 
-    last_them = next((t["text"] for t in reversed(turns) if t["speaker"] == "them"), "")
+    why = moment or "A reply is needed. Use a generic reaction if a specific one would invent a fact."
+    if pair:
+        why += (" It is a yes/no question about the wearer: write one line that says yes and "
+                "one that says no.")
+    elif stalled:
+        why += _STALLED
     user = prompts.CUE_USER.format(
         person=person_brief(person),
         transcript=format_transcript(turns[-config.CUE_CONTEXT_TURNS:]),
         last_them=last_them,
-        moment=moment or "A reply is needed. Use a generic reaction if a specific one would invent a fact.",
+        moment=why,
         schema=json.dumps(schema, indent=1))
     system = prompts.CUE_SYSTEM.format(max_words=max_words)
 
     data = await chat_json(system, user, max_tokens=180)
-    replies = _clean_list(data.get("replies"), max_words)
     # De-dupe while keeping order. Do not call the model again to pad the list.
-    seen: set[str] = set()
-    unique = []
-    for r in replies:
-        if r.lower() not in seen:
-            seen.add(r.lower())
-            unique.append(r)
-    raw = unique[:n]
-    checked = await filter_hallucinations(_cue_context(person, turns), raw)
-    if n:
-        checked = _ensure_replies(
+    raw = _unique(_clean_list(data.get("replies"), max_words))
+    if pair:
+        replies = await _yes_no_pair(person, turns, raw, report)
+    elif n:
+        raw = raw[:n]
+        checked = await filter_hallucinations(_cue_context(person, turns), raw, report=report)
+        replies = _ensure_replies(
             raw, checked, fill_empty=n, moment=moment, max_words=max_words, last_them=last_them)
+    else:
+        replies = []
     return {
-        "replies": checked,
-        "social": _clip(data.get("social"), max_words + 4) if want_social else None,
+        "replies": replies,
+        "social": None,
         "emotion": _clip(data.get("emotion"), 4) if want_emotion else None,
     }
+
+
+async def _yes_no_pair(person, turns: list[dict], raw: list[str],
+                       report: list | None) -> list[str]:
+    """[yes-line, no-line]. A missing or rejected side becomes a plain "Yes!" / "Not really."."""
+    yes = next((r for r in raw if "[" not in r and answer_side(r) == "yes"), None)
+    no = next((r for r in raw if "[" not in r and answer_side(r) == "no"), None)
+    if (yes is None or no is None) and report is not None:
+        report.extend({"text": r, "reason": "a yes/no question about the wearer needs one plain "
+                                            "yes-line and one plain no-line"}
+                      for r in raw if r not in (yes, no))
+    candidates = [x for x in (yes, no) if x]
+    kept = await filter_hallucinations(
+        _cue_context(person, turns) + "\n\n" + _PAIR_CONTEXT, candidates, report=report)
+    return [yes if yes in kept else _PAIR_FALLBACK[0], no if no in kept else _PAIR_FALLBACK[1]]
 
 
 def _cue_context(person, turns: list[dict]) -> str:
@@ -317,34 +492,82 @@ def _keep_indexes(keep, n: int) -> set[int]:
     return chosen
 
 
-async def filter_hallucinations(context: str, replies: list[str]) -> list[str]:
+def _drop_reasons(why, n: int) -> dict[int, str]:
+    """The checker's {"index": "reason"} map, tolerating lists and string keys."""
+    out: dict[int, str] = {}
+    if isinstance(why, dict):
+        items = why.items()
+    elif isinstance(why, list):
+        items = enumerate(why) if all(isinstance(x, str) for x in why) else (
+            (x.get("index", x.get("i")), x.get("reason") or x.get("why"))
+            for x in why if isinstance(x, dict))
+    else:
+        return out
+    for k, v in items:
+        try:
+            idx = int(str(k).strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < n and isinstance(v, str) and v.strip():
+            out[idx] = v.strip()[:200]
+    return out
+
+
+async def filter_hallucinations(context: str, replies: list[str],
+                                report: list | None = None) -> list[str]:
     """Drop replies that invent a concrete fact. Keep relevant help in new wording.
 
     An empty list skips the checker. If the checker fails or omits `keep`, every
     reply is dropped so an unverified line is never shown. The caller then puts
     a generic line in each empty slot. Order of the survivors stays as written.
+    Each dropped line is appended to `report` as {"text", "reason"} for debugging.
     """
     if not replies:
         return []
+
+    def reject_all(reason: str) -> list[str]:
+        if report is not None:
+            report.extend({"text": r, "reason": reason} for r in replies)
+        return []
+
     numbered = "\n".join(f"{i}. {reply}" for i, reply in enumerate(replies))
     user = prompts.CHECK_USER.format(context=context, replies=numbered)
     try:
         data = await chat_json(
             prompts.CHECK_SYSTEM, user,
             model=config.LLM_CHECK_MODEL or None,
-            max_tokens=80, temperature=0)
+            max_tokens=200, temperature=0)
     except Exception as e:
         log.warning("hallucination check failed: %s", e)
-        return []
+        return reject_all(f"not verified: checker failed ({str(e)[:120]})")
     keep = data.get("keep") if isinstance(data, dict) else None
     if not isinstance(keep, list):
         log.warning("hallucination check returned no keep list")
-        return []
+        return reject_all("not verified: checker returned no keep list")
     chosen = _keep_indexes(keep, len(replies))
-    dropped = [replies[i] for i in range(len(replies)) if i not in chosen]
+    reasons = _drop_reasons(data.get("why"), len(replies))
+    dropped = [i for i in range(len(replies)) if i not in chosen]
     if dropped:
-        log.info("checker dropped %s", dropped)
+        log.info("checker dropped %s", [(replies[i], reasons.get(i, "")) for i in dropped])
+        if report is not None:
+            report.extend({"text": replies[i], "reason": reasons.get(i) or "checker gave no reason"}
+                          for i in dropped)
     return [reply for i, reply in enumerate(replies) if i in chosen]
+
+
+async def confirm_name(turns: list[dict], candidate: str) -> str | None:
+    """Ask the (small, fast) checker model whether `candidate` is the other person's name.
+
+    "I'm Kabir" and "I'm Indian" look the same to a pattern. Returns the name, or None.
+    The model may only confirm or reject the candidate, never swap in another name.
+    """
+    user = prompts.NAME_USER.format(transcript=format_transcript(turns[-6:]), candidate=candidate)
+    data = await chat_json(prompts.NAME_SYSTEM, user, model=config.LLM_CHECK_MODEL or None,
+                           max_tokens=40, temperature=0)
+    name = _clean_name(data.get("name"))
+    if not name or name.split()[0].lower() != candidate.split()[0].lower():
+        return None
+    return name
 
 
 def worth_opener(person) -> bool:
@@ -375,7 +598,7 @@ def opener_hook(person) -> str:
     return "Nothing specific. A warm hello is enough."
 
 
-async def opening_line(person, settings: dict) -> list[str]:
+async def opening_line(person, settings: dict, *, report: list | None = None) -> list[str]:
     """One sayable starter from memory, or nothing. Does not call the model without memory."""
     if not worth_opener(person):
         return []
@@ -390,12 +613,13 @@ async def opening_line(person, settings: dict) -> list[str]:
         f"Bring up this first: {opener_hook(person)}\n\n"
         "Nobody has spoken yet."
     )
-    kept = await filter_hallucinations(context, lines)
+    kept = await filter_hallucinations(context, lines, report=report)
     # A rejected or missing starter still becomes a hello. The moment was worth opening.
     return _ensure_replies(lines, kept, fill_empty=1, moment="opener", max_words=max_words)
 
 
-async def icebreaker(person, turns: list[dict], settings: dict) -> dict:
+async def icebreaker(person, turns: list[dict], settings: dict, *,
+                     report: list | None = None) -> dict:
     """A new easy thread when the conversation has stalled. Not a reply to the last line.
 
     One model writes the lines. The checker drops any that invent a fact. An empty
@@ -409,39 +633,79 @@ async def icebreaker(person, turns: list[dict], settings: dict) -> dict:
         transcript=format_transcript(turns[-config.CUE_CONTEXT_TURNS:]))
     system = prompts.ICEBREAKER_SYSTEM.format(max_words=max_words)
     data = await chat_json(system, user, max_tokens=120, temperature=0.4)
-    replies = _clean_list(data.get("replies"), max_words)
-    seen: set[str] = set()
-    unique = []
-    for r in replies:
-        if r.lower() not in seen:
-            seen.add(r.lower())
-            unique.append(r)
-    raw = unique[:1]
+    raw = _unique(_clean_list(data.get("replies"), max_words))[:1]
     context = (
         f"Known about this person:\n{person_brief(person)}\n\n"
         f"Conversation so far:\n{format_transcript(turns[-config.CUE_CONTEXT_TURNS:])}\n\n"
         "These lines are ice breakers. They open a new thread. They are not answers."
     )
-    kept = await filter_hallucinations(context, raw)
+    kept = await filter_hallucinations(context, raw, report=report)
     lines = _ensure_replies(
         raw, kept, fill_empty=1, moment="icebreaker", max_words=max_words)[:1]
-    social = "Try a new topic" if settings.get("social", True) else None
-    return {"replies": lines, "social": social, "emotion": None, "kind": "icebreaker"}
+    return {"replies": lines, "social": None, "emotion": None, "kind": "icebreaker"}
 
 
 def _clean_list(v, max_words) -> list[str]:
     if isinstance(v, str):
         v = [v]
-    return [c for c in (_clip(x, max_words) for x in (v or [])) if c]
+    if not isinstance(v, list):
+        return []
+    return [c for c in (_fix_blanks(_clip(x, max_words)) for x in v) if c]
+
+
+# A real blank says what goes there ("[your city]", "[what you did]") or offers
+# choices ("[Yes / Not yet]"). The model sometimes brackets a plain word from
+# the sentence ("I might be able to [come]"), which reads as a glitch.
+_BLANK = re.compile(r"\[([^\[\]]{1,60})\]")
+_BLANK_LEADS = ("your ", "you ", "what ", "where ", "when ", "which ", "who ", "how ", "why ")
+
+
+def _real_blank(inner: str) -> bool:
+    low = inner.strip().lower()
+    return "/" in low or " or " in low or low.startswith(_BLANK_LEADS) or low == "your"
+
+
+def _fix_blanks(s: str | None) -> str | None:
+    if not s:
+        return s
+    return _BLANK.sub(lambda m: m.group(0) if _real_blank(m.group(1)) else m.group(1).strip(), s)
+
+
+def _line_key(line: str) -> str:
+    return re.sub(r"[\s.!?,]+$", "", (line or "").lower())
+
+
+def _unique(lines: list[str]) -> list[str]:
+    """Drop repeats (ignoring case and end punctuation), keeping the first."""
+    seen: set[str] = set()
+    out = []
+    for line in lines:
+        key = _line_key(line)
+        if key not in seen:
+            seen.add(key)
+            out.append(line)
+    return out
+
+
+# "1. Hi", "- Hi", "Reply 2: Hi", "Option: Hi" -> "Hi". The model sometimes numbers lines.
+_LABEL = re.compile(r"^(?:[-*•]\s+|\d{1,2}[.)]\s+|(?:reply|option|suggestion|answer)\s*\d*\s*[:\-]\s*)",
+                    re.I)
+_QUOTES = "\"'“”‘’`"
 
 
 def _clip(s, max_words) -> str | None:
     """Keep the whole line. The prompt asks for a short caption; we do not chop it
-    or stamp an ellipsis on the end."""
+    or stamp an ellipsis on the end. Labels and wrapping quotes are removed."""
     del max_words
-    if not s or not isinstance(s, str) or s.strip().lower() in ("null", "none", "n/a"):
+    if not s or not isinstance(s, str):
         return None
-    return s.strip().strip('"')
+    s = _LABEL.sub("", s.strip()).strip()
+    if len(s) >= 2 and s[0] in _QUOTES and s[-1] in _QUOTES:
+        s = s[1:-1].strip()
+    s = s.strip('"').strip()
+    if not s or s.lower() in ("null", "none", "n/a"):
+        return None
+    return s
 
 
 # ---------------------------------------------------------------- end of conversation
@@ -455,15 +719,23 @@ async def summarize(person, turns: list[dict]) -> dict:
     data = await chat_json(prompts.SUMMARY_SYSTEM, user,
                            model=config.LLM_SUMMARY_MODEL or None,
                            max_tokens=900, temperature=0.2)
-    profile = data.get("profile") or {}
+    profile = data.get("profile")
+    if not isinstance(profile, dict):
+        profile = {}
     for k in ("key_facts", "interests", "communication_tips", "follow_ups"):
         profile[k] = _str_list(profile.get(k), 8)
     for k in ("relationship", "recall_hint", "designation"):
         profile[k] = str(profile.get(k) or "").strip()
-    if person:
-        for k in ("relationship", "designation"):
-            if person.profile.get(k) and not profile[k]:
-                profile[k] = str(person.profile[k]).strip()
+    old = (person.profile or {}) if person else {}
+    for k in ("relationship", "designation", "recall_hint"):
+        if old.get(k) and not profile[k]:
+            profile[k] = str(old[k]).strip()
+    # A model that returns an empty list usually forgot the old one. Losing what
+    # the glasses knew about someone is worse than keeping a stale line.
+    # Follow-ups are the exception: finishing them is the point.
+    for k in ("key_facts", "interests", "communication_tips"):
+        if not profile[k] and old.get(k):
+            profile[k] = _str_list(old.get(k), 8)
     profile["designation"] = profile["designation"][:60]
     record = {
         "title": str(data.get("title") or "").strip()[:80],
@@ -473,9 +745,23 @@ async def summarize(person, turns: list[dict]) -> dict:
         "key_points": _str_list(data.get("key_points"), 5),
         "follow_ups": _str_list(data.get("conversation_follow_ups"), 5),
     }
-    name = data.get("name")
-    return {"record": record, "name": name if isinstance(name, str) and name.strip() else None,
-            "profile": profile}
+    return {"record": record, "name": _clean_name(data.get("name")), "profile": profile}
+
+
+_NOT_A_NAME = {"null", "none", "unknown", "n/a", "na", "them", "me", "they", "person", "someone",
+               "the person", "not stated", "not mentioned"}
+
+
+def _clean_name(v) -> str | None:
+    """A real first name or full name, or None. Models sometimes write 'unknown'."""
+    if not isinstance(v, str):
+        return None
+    name = v.strip().strip(".,!\"'").strip()
+    if not name or name.lower() in _NOT_A_NAME:
+        return None
+    if len(name) > 40 or len(name.split()) > 4 or not re.search(r"[^\W\d_]", name):
+        return None
+    return name
 
 
 def _str_list(v, limit: int) -> list[str]:

@@ -17,14 +17,16 @@
   if (!store.get("voice_profile") && store.get("self_voice_db") != null)
     store.set("voice_profile", { me: { db: store.get("self_voice_db"), f0: null } });
 
-  const KEYS = ["num_replies", "social", "emotion", "turn_hints", "max_words", "fade_idle"];
+  const KEYS = ["num_replies", "emotion", "turn_hints", "max_words", "fade_idle",
+                "speak_single", "mute_while_speaking"];
   const WAKE_MS = 8000;
   let mode = store.get("speaker_mode") || "auto";
 
   function readSettings() {
     return {
-      num_replies: +$("num_replies").value, social: $("social").checked, emotion: $("emotion").checked,
+      num_replies: +$("num_replies").value, emotion: $("emotion").checked,
       turn_hints: $("turn_hints").checked, max_words: +$("max_words").value,
+      speak_single: $("speak_single").checked,
       speaker_mode: mode, voice_profile: store.get("voice_profile"),
     };
   }
@@ -36,9 +38,83 @@
       if (k === "fade_idle") {
         if (el.checked && (view.replies.length || view.pending || view.social)) wake();
         else applyFade();
-      } else send({ type: "settings", settings: readSettings() });
+      } else if (k === "mute_while_speaking") {
+        // Only this page uses it: the mic is gated here, before anything is sent.
+      } else {
+        if (k === "speak_single" && !el.checked) stopVoice();
+        send({ type: "settings", settings: readSettings() });
+      }
     });
   }
+
+  // ---------- spoken suggestions ----------
+  // The server sends {"type":"speak"} only when the lens shows a single suggestion.
+  // It brings its own audio (TTS_PROVIDER=api) or just the text, which the
+  // browser's voice reads. While it plays, the mic sends silence (if that box is
+  // ticked) so the voice from the speakers is not transcribed as someone talking.
+  const MIC_TAIL_MS = 350;                // room echo after the voice stops
+  let voiceAudio = null, voiceId = 0, micQuietUntil = 0;
+
+  function micMuted() {
+    return $("mute_while_speaking").checked && Date.now() < micQuietUntil;
+  }
+  function holdMic(ms) { micQuietUntil = Math.max(micQuietUntil, Date.now() + ms); }
+  function voiceDone(id) {
+    if (id !== voiceId) return;
+    voiceAudio = null;
+    micQuietUntil = Date.now() + MIC_TAIL_MS;
+  }
+  function stopVoice() {
+    voiceId += 1;
+    const wasPlaying = (voiceAudio && !voiceAudio.paused) || ("speechSynthesis" in window && (speechSynthesis.speaking || speechSynthesis.pending));
+    if (voiceAudio) { try { voiceAudio.pause(); } catch {} voiceAudio = null; }
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
+    micQuietUntil = wasPlaying ? Date.now() + MIC_TAIL_MS : 0;
+  }
+  // The default voice is often the robotic offline one. Prefer a natural voice in
+  // the page's language when the browser has one (Edge "Online (Natural)", Chrome "Google").
+  let deviceVoice = null;
+  function pickVoice() {
+    if (!("speechSynthesis" in window)) return;
+    const lang = (document.documentElement.lang || navigator.language || "en").toLowerCase().slice(0, 2);
+    const voices = speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith(lang));
+    deviceVoice = voices.find((v) => /natural|neural|online/i.test(v.name))
+      || voices.find((v) => /google/i.test(v.name)) || voices.find((v) => v.default) || voices[0] || null;
+  }
+  if ("speechSynthesis" in window) {
+    pickVoice();
+    speechSynthesis.addEventListener?.("voiceschanged", pickVoice);
+  }
+  function sayWithDevice(text, id) {
+    if (!("speechSynthesis" in window) || !text) { voiceDone(id); return; }
+    const u = new SpeechSynthesisUtterance(text);
+    if (deviceVoice) u.voice = deviceVoice;
+    u.lang = deviceVoice ? deviceVoice.lang : (document.documentElement.lang || navigator.language || "en-US");
+    u.rate = 1.05;
+    u.onend = u.onerror = () => voiceDone(id);
+    // onend does not always fire in Chrome. Never leave the mic muted for long.
+    holdMic(Math.min(9000, 1200 + text.split(/\s+/).length * 450));
+    speechSynthesis.speak(u);
+  }
+  function speak(m) {
+    stopVoice();
+    if (m.stop || !$("speak_single").checked) return;
+    const id = voiceId;
+    if (!m.audio) { sayWithDevice(m.text, id); return; }
+    const a = new Audio(`data:${m.mime || "audio/wav"};base64,${m.audio}`);
+    let fellBack = false;
+    const fallback = () => {          // audio would not decode or play: read it instead
+      if (fellBack || id !== voiceId) return;
+      fellBack = true; voiceAudio = null;
+      sayWithDevice(m.text, id);
+    };
+    voiceAudio = a;
+    holdMic(9000);
+    a.onended = () => voiceDone(id);
+    a.onerror = fallback;
+    a.play().catch(fallback);
+  }
+  $("testVoice").onclick = () => speak({ text: "This is how a suggestion will sound." });
 
   // ---------- speaker mode ----------
   function setMode(m) {
@@ -70,6 +146,7 @@
   function ptt(down) {
     if (down === pttDown || $("ptt").disabled) return;
     pttDown = down;
+    if (down) stopVoice();           // they are talking now: stop reading, open the mic
     $("ptt").classList.toggle("down", down);
     $("ptt").textContent = down ? "Listening to you…" : "Hold while you speak (or hold Space)";
     send({ type: "ptt", down });
@@ -98,8 +175,32 @@
     ws = new WebSocket(`${proto}://${location.host}/ws`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => { setConn(true); send({ type: "settings", settings: readSettings() }); };
-    ws.onclose = () => { setConn(false); if (stream) setTimeout(connect, 1500); };
-    ws.onmessage = (e) => handle(JSON.parse(e.data));
+    ws.onclose = () => {
+      setConn(false);
+      // The server ends (and saves) the conversation when the socket drops. A new
+      // connection is a new session, so old line numbers would point at the wrong
+      // lines: freeze them and clear the lens.
+      retireTranscript("Connection dropped. The lines above were saved as the previous conversation.");
+      stopVoice();
+      clearHud();
+      if (calibTimer) finishCalib(null);
+      if (stream) setTimeout(connect, 1500);
+    };
+    ws.onmessage = (e) => { try { handle(JSON.parse(e.data)); } catch (err) { console.warn(err); } };
+  }
+  // Line numbers start again at 0 in every conversation. An old line left
+  // clickable would flip a line of the new one, and a speaker fix for the new
+  // line 0 used to repaint the old line 0. Freeze them and drop their numbers.
+  function retireTranscript(text) {
+    const lines = $("transcript").querySelectorAll(".line:not(:disabled)");
+    if (!lines.length) return;
+    lines.forEach((b) => {
+      b.disabled = true; b.onclick = null; b.removeAttribute("data-index"); b.title = "From an earlier conversation";
+    });
+    const note = document.createElement("p");
+    note.className = "muted small divider";
+    note.textContent = text;
+    $("transcript").appendChild(note);
   }
   function setConn(on) { $("conn").textContent = on ? "Connected" : "Offline"; $("conn").className = "pill " + (on ? "ok" : "bad"); }
 
@@ -143,7 +244,9 @@
       registerProcessor("down", Down);`;
     await audioCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: "text/javascript" })));
     const node = new AudioWorkletNode(audioCtx, "down");
-    node.port.onmessage = (e) => sendBin(MSG_AUDIO, e.data);
+    // While a suggestion is read out, send silence of the same length: the server's
+    // pause clocks keep running, and the voice is never heard as speech.
+    node.port.onmessage = (e) => sendBin(MSG_AUDIO, micMuted() ? new ArrayBuffer(e.data.byteLength) : e.data);
     audioCtx.createMediaStreamSource(stream).connect(node);
   }
 
@@ -164,7 +267,7 @@
   const view = { personId: null, person: null, turn: null, emotion: "", social: "", replies: [], pending: false, note: "" };
   let noteTimer = 0;
   let spot = { place: "bottom", side: "left" };
-  let spotHold = 0;
+  let spotHold = 0, lastMoveAt = 0;
   const SPOTS = [
     { place: "bottom", side: "left" },
     { place: "bottom", side: "right" },
@@ -187,6 +290,16 @@
     };
   }
 
+  // Technical problems (rate limits, timeouts) go under the camera, never on the lens.
+  let pageNoteTimer = 0;
+  function pageNote(text) {
+    const el = $("pageNote");
+    if (!el) return;
+    el.textContent = text || "";
+    clearTimeout(pageNoteTimer);
+    if (text) pageNoteTimer = setTimeout(() => { el.textContent = ""; }, 10000);
+  }
+
   function setNote(text, ms) {
     view.note = text || "";
     clearTimeout(noteTimer);
@@ -202,7 +315,10 @@
     const plate = $("lensPlate");
     if (!plate) return;
     const fade = !!($("fade_idle") && $("fade_idle").checked);
-    const bright = !fade || Date.now() < awakeUntil;
+    // It used to dim 8 s after a suggestion appeared, while the wearer was still
+    // reading it, so lines seemed to vanish. Only the name card on its own rests.
+    const busy = view.replies.length > 0 || view.pending || !!view.social || !!view.note;
+    const bright = !fade || busy || Date.now() < awakeUntil;
     // Important so a cached stylesheet animation cannot pin the card at full strength.
     plate.style.setProperty("opacity", bright ? "1" : "0.18", "important");
     $("hud").classList.toggle("resting", fade && !bright);
@@ -267,24 +383,23 @@
 
     const replies = $("hudReplies");
     replies.replaceChildren();
+    view.replies.forEach((r, i) => {
+      const row = document.createElement("div");
+      row.className = "reply";
+      if (view.replies.length > 1) {
+        const n = document.createElement("span");
+        n.className = "n";
+        n.textContent = String(i + 1);
+        row.append(n);
+      }
+      row.append(document.createTextNode(r));
+      replies.append(row);
+    });
     if (view.pending) {
       const row = document.createElement("div");
       row.className = "pending";
       row.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
       replies.append(row);
-    } else {
-      view.replies.forEach((r, i) => {
-        const row = document.createElement("div");
-        row.className = "reply";
-        if (view.replies.length > 1) {
-          const n = document.createElement("span");
-          n.className = "n";
-          n.textContent = String(i + 1);
-          row.append(n);
-        }
-        row.append(document.createTextNode(r));
-        replies.append(row);
-      });
     }
     replies.hidden = !view.pending && !view.replies.length;
 
@@ -333,6 +448,7 @@
     return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
   }
   function applySpot(s) {
+    if (s.place !== spot.place || s.side !== spot.side) lastMoveAt = Date.now();
     spot = s; spotHold = 0;
     const lens = $("hud");
     lens.dataset.place = s.place;
@@ -346,15 +462,14 @@
       w: b[2] + 0.06,
       h: b[3] + 0.04,
     };
+    // The box used to jump as soon as the face touched it, and drift back to its
+    // favourite corner when the face moved off, so it seemed to blink out. Now it
+    // stays put unless the face has covered it for a moment, and never moves
+    // twice within two seconds.
+    if (!overlaps(region(spot), face)) { spotHold = 0; return; }
     const open = SPOTS.filter((s) => !overlaps(region(s), face));
-    const preferred = open[0] || spot;
-    if (overlaps(region(spot), face)) {
-      spotHold = 0;
-      if (preferred.place !== spot.place || preferred.side !== spot.side) applySpot(preferred);
-      return;
-    }
-    if (preferred.place === spot.place && preferred.side === spot.side) { spotHold = 0; return; }
-    if (++spotHold >= 4) applySpot(preferred);
+    if (!open.length) return;
+    if (++spotHold >= 2 && Date.now() - lastMoveAt > 2000) applySpot(open[0]);
   }
   function drawFace(b) {
     const box = $("facebox");
@@ -372,15 +487,22 @@
         if (m.ready) { if (view.note) { view.note = ""; renderLens(); } }
         else setNote(m.message || "");
         break;
-      case "face": drawFace(m.bbox); break;
+      case "face":
+        if (m.visible) lastFaceAt = Date.now();
+        drawFace(m.bbox);
+        break;
       case "person": {
         const same = view.personId != null && view.personId === m.id;
+        const renamed = same && view.person && view.person.name !== (m.name || "").trim();
         view.personId = m.id;
         view.person = memoryFrom(m);
-        // A new face replaces the card. The same person (a rename) keeps a starter already up.
+        // A new face replaces the card. The same person keeps the lines already up;
+        // if they just said their name, the card lights up so the wearer sees it.
         if (!same) {
           view.replies = []; view.pending = false; view.emotion = ""; view.social = "";
+          stopVoice();
         }
+        if (!same || renamed) wake();
         renderLens();
         break;
       }
@@ -395,6 +517,7 @@
         // Leaving the lines up does not keep the box bright.
         if (m.dismissed) {
           view.pending = false; view.replies = []; view.social = "";
+          stopVoice();
           renderLens();
           break;
         }
@@ -411,17 +534,90 @@
         if (changed && (replies.length || social)) wake();
         renderLens();
         break;
-      case "calibrated":
-        $("calib").textContent = "Set up my voice"; $("calib").disabled = false;
-        if (m.profile) store.set("voice_profile", m.profile);
-        else $("calibInfo").textContent = "Didn't hear enough speech. Try again and keep talking for 5 seconds.";
-        if (m.profile) showVoiceState();
-        break;
+      case "speak": speak(m); break;
+      case "calibrated": finishCalib(m.profile); break;
       case "voice_profile": store.set("voice_profile", m.profile); showVoiceState(); break;
-      case "conversation_saved": addSaved(m); clearHud(); break;
-      case "error": console.warn(m); setNote((m.message || "Something went wrong").slice(0, 90), 7000); break;
+      case "conversation_ended":
+        // Saving happens in the background. The next conversation starts now:
+        // old lines freeze, captions clear, and the card stays if they are still
+        // here (the server sends it again, with a learned name, once saved).
+        retireTranscript("Conversation ended. A new one starts here.");
+        stopVoice();
+        if (Date.now() - lastFaceAt < 2500 && view.person) {
+          view.replies = []; view.pending = false; view.social = ""; view.emotion = ""; view.turn = null;
+          renderLens();
+        } else clearHud();
+        break;
+      case "conversation_saved":
+        addSaved(m);      // the lens may already show the next conversation; leave it alone
+        break;
+      case "hallucination": addHallucination(m, true); break;
+      case "error": console.warn(m); pageNote((m.message || "Something went wrong").slice(0, 140)); break;
     }
   }
+  let lastFaceAt = 0;
+
+  // ---------- hallucination log (debug, never on the lens) ----------
+  const KIND = {
+    reply: "Reply suggestion", stall_reply: "Reply after a stall", icebreaker: "Ice breaker",
+    alternative: "Second answer", opener: "Conversation starter", transcript: "Speech-to-text",
+    skipped: "No reply given",
+  };
+  let hallCount = 0;
+  function hallVisible(item) {
+    const f = $("hallFilter").value;
+    const k = item.dataset.kind;
+    if (f === "all") return true;
+    if (f === "transcript" || f === "skipped") return k === f;
+    return k !== "transcript" && k !== "skipped";
+  }
+  function addHallucination(m, live) {
+    $("hallEmpty")?.remove();
+    const d = document.createElement("div");
+    d.className = "hall" + (m.kind === "transcript" ? " transcript-drop" : "") + (m.kind === "skipped" ? " skipped" : "");
+    d.dataset.kind = m.kind;
+    const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; e.textContent = text; return e; };
+
+    const head = mk("div", "head", "");
+    head.append(mk("span", "kind", KIND[m.kind] || m.kind));
+    head.append(mk("span", "", new Date((m.t || Date.now() / 1000) * 1000).toLocaleTimeString()));
+    if (m.person) head.append(mk("span", "", "with " + m.person));
+    if (m.kind === "transcript") {
+      head.append(mk("span", "", `${m.speaker === "me" ? "Me" : "Them"} · conf ${m.conf ?? "?"} · ${m.duration ?? "?"} s`));
+    }
+    d.append(head);
+    if (m.anchor) d.append(mk("div", "anchor", `Them: "${m.anchor}"`));
+    if (m.reason) d.append(mk("div", "why", "Why: " + m.reason));
+    for (const r of m.rejected || []) {
+      d.append(mk("div", "bad", r.text));
+      if (r.reason) d.append(mk("div", "why", r.reason));
+    }
+    if ((m.shown || []).length) d.append(mk("div", "instead", "Shown instead: " + m.shown.join("  |  ")));
+    if ((m.recent || []).length) {
+      const det = document.createElement("details");
+      det.append(mk("summary", "", "Conversation at the time"));
+      for (const t of m.recent) det.append(mk("div", "", `${t.speaker === "me" ? "Me" : "Them"}: ${t.text}`));
+      d.append(det);
+    }
+    d.hidden = !hallVisible(d);
+    $("hallList").prepend(d);
+    hallCount += 1;
+    $("hallCount").textContent = hallCount;
+    if (live) $("hallCount").classList.add("hot");
+  }
+  $("hallFilter").onchange = () => {
+    $("hallList").querySelectorAll(".hall").forEach((d) => { d.hidden = !hallVisible(d); });
+  };
+  $("debugPanel").addEventListener("toggle", () => { if ($("debugPanel").open) $("hallCount").classList.remove("hot"); });
+  $("hallClear").onclick = async () => {
+    if (!confirm("Delete the whole hallucination log?")) return;
+    await fetch("/api/debug/hallucinations", { method: "DELETE" }).catch(() => {});
+    hallCount = 0; $("hallCount").textContent = "0"; $("hallCount").classList.remove("hot");
+    $("hallList").innerHTML = '<p class="muted small" id="hallEmpty">Nothing logged yet.</p>';
+  };
+  // Earlier entries survive a page refresh.
+  fetch("/api/debug/hallucinations?limit=50").then((r) => r.ok ? r.json() : [])
+    .then((events) => events.forEach((e) => addHallucination(e, false))).catch(() => {});
 
   const SRC = { button: "you held the button", auto: "detected by voice", corrected: "you corrected this", calibration: "voice setup" };
   function addLine(m) {
@@ -459,16 +655,33 @@
 
   // ---------- buttons ----------
   $("start").onclick = () => start().catch((e) => alert("Camera or microphone could not start: " + e.message));
-  $("end").onclick = () => send({ type: "end_conversation" });
+  $("end").onclick = () => {
+    send({ type: "end_conversation" });
+    $("end").disabled = true;
+    setTimeout(() => { if (stream) $("end").disabled = false; }, 1500);
+  };
+  let calibTimer = 0, calibTick = 0;
+  function finishCalib(profile) {
+    clearInterval(calibTick); clearTimeout(calibTimer); calibTimer = 0;
+    $("calib").textContent = "Set up my voice"; $("calib").disabled = !stream;
+    if (profile) { store.set("voice_profile", profile); showVoiceState(); }
+    else $("calibInfo").textContent = "Didn't hear enough speech. Try again and keep talking for 5 seconds.";
+  }
   $("calib").onclick = () => {
+    if (!ws || ws.readyState !== 1) return;
     send({ type: "calibrate_start" }); $("calib").disabled = true;
     let left = 5;
     $("calib").textContent = `Keep talking… ${left}`;
-    const t = setInterval(() => {
+    calibTick = setInterval(() => {
       left -= 1;
       if (left > 0) $("calib").textContent = `Keep talking… ${left}`;
-      else { clearInterval(t); $("calib").textContent = "Checking…"; send({ type: "calibrate_stop" }); }
+      else {
+        clearInterval(calibTick); $("calib").textContent = "Checking…"; send({ type: "calibrate_stop" });
+        // The answer never came (connection dropped): do not leave the button stuck.
+        calibTimer = setTimeout(() => finishCalib(null), 5000);
+      }
     }, 1000);
+    calibTimer = -1;     // in progress
   };
   $("hudonly").onclick = () => document.body.classList.toggle("hudonly");
 

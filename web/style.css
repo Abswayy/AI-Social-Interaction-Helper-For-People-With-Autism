@@ -148,7 +148,7 @@ label.field .hint { font-weight: 400; color: var(--ink-soft); }
 .lens .pending i:nth-child(2) { animation-delay: .15s; }
 .lens .pending i:nth-child(3) { animation-delay: .3s; }
 @keyframes cueblink { 0%, 100% { opacity: .25 } 50% { opacity: 1 } }
-.lens-social { color: #f0d7a2; font-size: 0.78em; max-width: 24em; }
+.lens-social { color: rgba(255, 255, 255, .78); font-size: 0.78em; max-width: 24em; }
 .lens-note { color: #f0b4b4; font-size: 0.78em; max-width: 24em; }
 .lens.has-replies .lens-context, .lens.has-replies .lens-ask { display: none; }
 
@@ -246,3 +246,31 @@ body.hudonly #facebox { display: none !important; }
 .shots { display: flex; gap: 8px; flex-wrap: wrap; }
 .shots img { width: 72px; height: 72px; object-fit: cover; border-radius: var(--radius-sm); }
 @media (max-width: 700px) { .reg { grid-template-columns: 1fr; } }
+
+/* Debug: rejected suggestions and dropped transcripts. Never on the lens. */
+.line:disabled { cursor: default; opacity: .55; }
+.line:disabled:hover { border-color: transparent; }
+.debug summary { cursor: pointer; }
+.debug summary .count { margin-left: 8px; }
+.debug .count { font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 99px; background: var(--fog); color: var(--ink-soft); }
+.debug .count.hot { background: var(--amber-soft); color: var(--amber); }
+.debug .tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.debug .tools select { width: auto; }
+.hall-list { display: grid; gap: 8px; max-height: 420px; overflow: auto; margin-top: 10px; }
+.hall { border: 1px solid var(--line); border-left: 3px solid var(--amber); border-radius: var(--radius-sm); padding: 8px 10px; font-size: 14px; }
+.hall.transcript-drop { border-left-color: var(--indigo); }
+.hall .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; color: var(--ink-soft); }
+.hall .kind { font-weight: 700; color: var(--amber); text-transform: uppercase; letter-spacing: .03em; }
+.hall.transcript-drop .kind { color: var(--indigo); }
+.hall.skipped { border-left-color: var(--ink-soft); }
+.hall.skipped .kind { color: var(--ink-soft); }
+.hall.skipped .why { color: var(--ink); }
+.hall .anchor { margin-top: 4px; }
+.hall .bad { margin-top: 4px; text-decoration: line-through; text-decoration-color: var(--danger); }
+.hall .why { font-size: 13px; color: var(--danger); }
+.hall .instead { margin-top: 4px; font-size: 13px; color: var(--sage); }
+.hall details { margin-top: 4px; font-size: 13px; color: var(--ink-soft); }
+.hall details div { padding-left: 8px; }
+
+.transcript .divider { border-top: 1px dashed var(--line); padding-top: 6px; margin: 6px 0; }
+#pageNote { color: var(--danger); }

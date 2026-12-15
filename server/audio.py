@@ -146,7 +146,11 @@ class SpeakerModel:
         # No profile of the other person yet: "me" only if close to my voice.
         return ("me", max(0.0, 1 - dm / 1.5)) if dm < 1.5 else ("them", min(1.0, (dm - 1.5) / 3))
 
-    def learn(self, speaker: str, db: float, f0: float | None, weight: float):
+    def learn(self, speaker: str, db: float | None, f0: float | None, weight: float):
+        if db is None:
+            # A short "uh" read as a hesitation may have no voiced frames, so no
+            # loudness. Correcting it used to crash the connection.
+            return
         if speaker == "me":
             if not self.me:
                 self.me = {"db": db, "f0": f0}
@@ -397,6 +401,6 @@ class TurnDetector:
                  "db": round(db, 1), "snr": round(snr, 1),
                  "f0": round(f0, 1) if f0 else None}]
 
-    def correct(self, db: float, f0: float | None, speaker: str):
+    def correct(self, db: float | None, f0: float | None, speaker: str):
         """User tapped a transcript line to fix who said it."""
         self.model.learn(speaker, db, f0, 0.4)

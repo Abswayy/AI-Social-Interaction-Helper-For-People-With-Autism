@@ -342,7 +342,7 @@ def test_checker_drops_invented_fact_and_keeps_relevant_reply(monkeypatch):
     turns = [{"speaker": "them", "text": "Where are you from?", "conf": 0.9}]
     out = asyncio.run(llm.live_cues(P(), turns, {"num_replies": 2, "max_words": 8}))
     assert out["replies"] == ["Good question, let me think", "What about you?"]
-    assert out["social"] == "Answer in your own words" and out["emotion"] == "curious"
+    assert out["social"] is None and out["emotion"] == "curious"      # no tips on the lens
     assert len(calls) == 2
     assert calls[0][0] != prompts.CHECK_SYSTEM and calls[1][0] == prompts.CHECK_SYSTEM
     check_user = calls[1][1]
@@ -396,7 +396,7 @@ def test_checker_failure_uses_generic_replies(monkeypatch):
     out = asyncio.run(llm.live_cues(None, turns, {"num_replies": 2}))
     assert out["replies"] == ["Good question, let me think"]
     assert "Delhi" not in out["replies"][0]
-    assert out["social"] == "They asked where you live"
+    assert out["social"] is None
 
     async def missing_keep(system, user, **kw):
         if system == prompts.CHECK_SYSTEM:
@@ -473,7 +473,7 @@ def test_empty_icebreaker_gets_a_generic_question(monkeypatch):
     out = asyncio.run(llm.icebreaker(None, turns, {"num_replies": 2, "max_words": 10, "social": True}))
     assert out["kind"] == "icebreaker"
     assert out["replies"] == ["How's your week been?"]
-    assert out["social"] == "Try a new topic"
+    assert out["social"] is None
     assert len(calls) == 1
 
 
@@ -597,7 +597,7 @@ def test_announce_card_hides_facts_and_asks_once(store, monkeypatch):
     })
     asked = []
 
-    async def fake_open(person, settings):
+    async def fake_open(person, settings, **kw):
         asked.append(llm.person_brief(person))
         return ["How did the exam go?"]
 
@@ -638,7 +638,7 @@ def test_announce_skips_opener_without_memory(store, monkeypatch):
         "relationship": "Neighbour", "key_facts": ["dog is Max"],
     })
 
-    async def boom(person, settings):
+    async def boom(person, settings, **kw):
         raise AssertionError("opener should not be requested")
 
     monkeypatch.setattr(S.llm, "opening_line", boom)
@@ -756,7 +756,7 @@ def _session_fakes(monkeypatch):
             self.n += 1
             return ("Hi, I'm Ravi, I just moved here." if self.n == 1 else "Nice to meet you Ravi"), 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         return {"replies": ["Welcome! Where from?", "How's it going?"], "social": None, "emotion": "friendly"}
 
     async def fake_summary(person, turns):
@@ -924,7 +924,7 @@ def test_reply_waits_five_seconds_of_silence(store, monkeypatch):
         def transcribe(self, audio_, context=""):
             return "How are you doing today?", 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         calls.append(moment)
         return {"replies": ["I'm good, thanks. How are you?"], "social": None, "emotion": None}
 
@@ -968,7 +968,7 @@ def test_a_few_hesitations_open_a_reply_before_five_seconds(store, monkeypatch):
         def transcribe(self, audio_, context=""):
             return self.lines.pop(0), 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         calls.append([t["text"] for t in turns])
         return {"replies": ["I'm good, thanks. How are you?"], "social": None, "emotion": None}
 
@@ -1016,7 +1016,7 @@ def test_an_umm_does_not_restart_the_five_seconds(store, monkeypatch):
         def transcribe(self, audio_, context=""):
             return self.lines.pop(0), 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         calls.append(1)
         return {"replies": ["I'm good, thanks"], "social": None, "emotion": None}
 
@@ -1058,14 +1058,14 @@ def test_icebreaker_after_eight_seconds_of_stall(store, monkeypatch):
 
     class One:
         def transcribe(self, audio_, context=""):
-            return "How are you doing today?", 0.9
+            return "I just got back from a really long trip", 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         asked.append(settings.get("num_replies"))
-        return {"replies": ["I'm good, thanks. How are you?", "What about you?"],
-                "social": None, "emotion": None}
+        lines = ["I'm good, thanks. How are you?", "What about you?"]
+        return {"replies": lines[:settings.get("num_replies")], "social": None, "emotion": None}
 
-    async def fake_ice(person, turns, settings):
+    async def fake_ice(person, turns, settings, **kw):
         return {"replies": ["How's your week been?"], "social": "Try a new topic",
                 "emotion": None, "kind": "icebreaker"}
 
@@ -1097,7 +1097,7 @@ def test_icebreaker_after_eight_seconds_of_stall(store, monkeypatch):
     ice = [m for m in out if m["type"] == "cues" and m.get("kind") == "icebreaker"]
     assert ice and ice[-1]["replies"] == [
         "I'm good, thanks. How are you?", "How's your week been?"]
-    assert ice[-1]["social"] == "Try a new topic"
+    assert ice[-1]["social"] is None
     assert out.index(ice[-1]) > out.index(midway[0])
 
 
@@ -1111,10 +1111,10 @@ def test_answering_cancels_the_icebreaker(store, monkeypatch):
         def transcribe(self, audio_, context=""):
             return self.lines.pop(0), 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         return {"replies": ["I'm good, thanks"], "social": None, "emotion": None}
 
-    async def fake_ice(person, turns, settings):
+    async def fake_ice(person, turns, settings, **kw):
         raise AssertionError("ice breaker after the wearer already answered")
 
     monkeypatch.setattr(S.llm, "live_cues", fake_cues)
@@ -1197,7 +1197,7 @@ def test_suggestion_survives_noise_while_it_is_written(store, monkeypatch):
         def transcribe(self, audio_, context=""):
             return "I just moved here last week", 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         started.set()
         await release.wait()
         return {"replies": ["Tell me more about that"], "social": None, "emotion": None}
@@ -1241,7 +1241,7 @@ def test_backchannel_while_suggestion_is_written_still_shows_it(store, monkeypat
         def transcribe(self, audio_, context=""):
             return self.lines.pop(0), 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         started.set()
         await release.wait()
         return {"replies": ["Tell me more about that"], "social": None, "emotion": None}
@@ -1313,7 +1313,7 @@ def test_cough_while_more_speech_is_transcribing_still_suggests(store, monkeypat
                 assert self.allow.wait(3), "first transcription was not released"
             return self.lines[i], 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         return {"replies": ["Tell me more about that"], "social": None, "emotion": None}
 
     monkeypatch.setattr(S.llm, "live_cues", fake_cues)
@@ -1361,7 +1361,7 @@ def test_short_uh_counts_toward_a_few_hesitations(store, monkeypatch):
         def transcribe(self, audio_, context=""):
             return self.lines.pop(0), 0.9
 
-    async def fake_cues(person, turns, settings, moment=""):
+    async def fake_cues(person, turns, settings, moment="", **kw):
         calls.append([t["text"] for t in turns])
         return {"replies": ["I'm good, thanks. How are you?"], "social": None, "emotion": None}
 

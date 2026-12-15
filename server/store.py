@@ -74,6 +74,11 @@ class DB:
         self.pg = url.startswith(("postgres://", "postgresql://"))
         self.tok = ({"ID": "SERIAL PRIMARY KEY", "FLOAT": "DOUBLE PRECISION", "BLOB": "BYTEA"} if self.pg
                     else {"ID": "INTEGER PRIMARY KEY AUTOINCREMENT", "FLOAT": "REAL", "BLOB": "BLOB"})
+        # One connection is shared by the event loop and FastAPI's worker threads.
+        # Without this lock a page request could run inside another thread's
+        # transaction, or two BEGINs could collide ("cannot start a transaction
+        # within a transaction"). Re-entrant so statements inside transaction() work.
+        self.lock = threading.RLock()
         self._connect()
 
     def _connect(self):
@@ -91,35 +96,38 @@ class DB:
         return s.replace("?", "%s") if self.pg else s
 
     def run(self, s: str, params=()) -> list[dict]:
-        for attempt in range(2):
-            try:
-                cur = self.conn.execute(self.sql(s), params)
-                if cur.description is None:
-                    return []
-                return [dict(r) for r in cur.fetchall()]
-            except Exception as e:
-                # Cloud databases drop idle connections: reconnect once.
-                if self.pg and attempt == 0 and "closed" in str(e).lower():
-                    self._connect()
-                    continue
-                raise
+        with self.lock:
+            for attempt in range(2):
+                try:
+                    cur = self.conn.execute(self.sql(s), params)
+                    if cur.description is None:
+                        return []
+                    return [dict(r) for r in cur.fetchall()]
+                except Exception as e:
+                    # Cloud databases drop idle connections: reconnect once.
+                    if self.pg and attempt == 0 and "closed" in str(e).lower():
+                        self._connect()
+                        continue
+                    raise
+        return []
 
     def insert(self, s: str, params=()) -> int:
         return int(self.run(s + " RETURNING id", params)[0]["id"])
 
     @contextlib.contextmanager
     def transaction(self):
-        if self.pg:
-            with self.conn.transaction():
-                yield
-        else:
-            self.conn.execute("BEGIN")
-            try:
-                yield
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self.lock:
+            if self.pg:
+                with self.conn.transaction():
+                    yield
+            else:
+                self.conn.execute("BEGIN")
+                try:
+                    yield
+                    self.conn.execute("COMMIT")
+                except Exception:
+                    self.conn.execute("ROLLBACK")
+                    raise
 
     def init_schema(self):
         for stmt in SCHEMA.format(**self.tok).split(";"):
@@ -139,6 +147,9 @@ class DB:
 
 
 # ------------------------------------------------------------------ models
+UNKNOWN_NAME = "Unknown Person"
+
+
 @dataclass
 class Person:
     id: int
@@ -153,8 +164,14 @@ class Person:
     notes: str = ""
     has_photo: bool = False
 
+    @property
+    def display_name(self) -> str:
+        """What the wearer sees. An auto-enrolled face is "Unknown Person" until a name is known."""
+        return self.name if self.named else UNKNOWN_NAME
+
     def public(self) -> dict:
         return {"id": self.id, "name": self.name, "named": self.named, "source": self.source,
+                "display_name": self.display_name,
                 "conversation_count": self.conversation_count, "profile": self.profile,
                 "latest_summary": self.latest_summary, "last_seen": self.last_seen,
                 "first_met": self.created_at, "notes": self.notes, "has_photo": self.has_photo}
@@ -231,7 +248,10 @@ class Store:
         return [_to_person(r) for r in rows]
 
     def rename(self, pid: int, name: str):
-        self.db.run("UPDATE people SET name=?, named=1 WHERE id=?", (name.strip(), pid))
+        name = (name or "").strip()[:80]
+        if not name:
+            return          # an empty name would leave a blank row on the People page
+        self.db.run("UPDATE people SET name=?, named=1 WHERE id=?", (name, pid))
 
     def update_person(self, pid: int, *, name: str | None = None, notes: str | None = None,
                       profile: dict | None = None) -> Person | None:
@@ -239,7 +259,10 @@ class Store:
         p = self.get(pid)
         if not p:
             return None
-        if name is not None and name.strip():
+        # The page may send back the placeholder ("Person 12" / "Unknown Person").
+        # That is not a name: it would mark them named and stop the glasses learning it.
+        if name is not None and name.strip() and (
+                p.named or name.strip() not in (p.name, UNKNOWN_NAME)):
             self.rename(pid, name)
         if notes is not None:
             self.db.run("UPDATE people SET notes=? WHERE id=?", (notes, pid))
@@ -265,8 +288,28 @@ class Store:
         return bytes(rows[0]["photo"]) if rows and rows[0]["photo"] is not None else None
 
     def merge(self, keep_id: int, drop_id: int):
-        """Fix a duplicate auto-registration (same person registered twice)."""
+        """Fix a duplicate auto-registration (same person registered twice).
+
+        What the glasses learned about the dropped record is kept: profile lists
+        are combined, empty text fields are filled in, notes are joined, and the
+        newer conversation summary wins.
+        """
+        keep, drop = self.get(keep_id), self.get(drop_id)
+        if not keep or not drop:
+            return
+        profile = _merge_profiles(keep.profile, drop.profile)
+        notes = "\n".join(n for n in (keep.notes.strip(), drop.notes.strip()) if n)
+        newer = (drop.last_seen or 0) > (keep.last_seen or 0)
+        summary = (drop.latest_summary if newer and drop.latest_summary else
+                   keep.latest_summary or drop.latest_summary)
+        last_seen = max(keep.last_seen or 0, drop.last_seen or 0) or None
+        first_met = min(t for t in (keep.created_at, drop.created_at, time.time()) if t)
         with self._lock, self.db.transaction():
+            self.db.run("UPDATE people SET profile=?, notes=?, latest_summary=?, last_seen=?, created_at=? "
+                        "WHERE id=?", (json.dumps(profile, ensure_ascii=False), notes, summary,
+                                       last_seen, first_met, keep_id))
+            if not keep.named and drop.named:
+                self.db.run("UPDATE people SET name=?, named=1 WHERE id=?", (drop.name, keep_id))
             self.db.run("UPDATE face_embeddings SET person_id=? WHERE person_id=?", (keep_id, drop_id))
             self.db.run("UPDATE conversations SET person_id=? WHERE person_id=?", (keep_id, drop_id))
             n = self.db.run("SELECT COUNT(*) AS n FROM conversations WHERE person_id=?", (keep_id,))[0]["n"]
@@ -350,6 +393,20 @@ class Store:
             people.append(d)
         return {"exported_at": time.time(), "people": people,
                 "unassigned_conversations": [self.conversation(c["id"]) for c in self.conversations(None, 1000)]}
+
+
+def _merge_profiles(keep: dict, drop: dict) -> dict:
+    out = dict(drop or {})
+    out.update({k: v for k, v in (keep or {}).items() if v not in (None, "", [])})
+    for k in PROFILE_LISTS:
+        seen, items = set(), []
+        for x in list((keep or {}).get(k) or []) + list((drop or {}).get(k) or []):
+            s = str(x).strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                items.append(s)
+        out[k] = items[:12]
+    return out
 
 
 def _to_person(r: dict) -> Person:
