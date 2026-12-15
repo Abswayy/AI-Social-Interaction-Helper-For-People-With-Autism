@@ -37,7 +37,7 @@ Remembering names, picking up on social cues and keeping a conversation going ar
 | Computer vision | OpenCV DNN: YuNet (detection), SFace (recognition), ONNX on CPU (~5 ms/frame) |
 | Audio | WebRTC VAD, custom noise gate, pitch (F0) and loudness speaker model |
 | Speech-to-text | Whisper large-v3 via Groq API (OpenAI or local `faster-whisper` optional) |
-| LLM | gpt-oss-120b via an OpenAI-compatible API (Groq default; OpenAI, Gemini, Claude or Ollama supported) |
+| LLM | gpt-oss-120b via an OpenAI-compatible API (Groq default; OpenAI, Gemini or Ollama supported) |
 | Voice output | Device text-to-speech (browser `speechSynthesis`), or any OpenAI-compatible `/audio/speech` (Groq Orpheus, OpenAI) |
 | Storage | SQLite (local) or PostgreSQL (`DATABASE_URL`) |
 | Frontend | Vanilla JS, HTML and CSS (live HUD, people dashboard, self-registration) |
